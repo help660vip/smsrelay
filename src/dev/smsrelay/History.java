@@ -88,18 +88,20 @@ final class History {
     String sql = "SELECT message,kind,source,title,captured,decision,synthetic,"
         + "(SELECT group_concat(DISTINCT t.state) FROM tasks t WHERE t.message=e.message)"
         + " FROM relay_events e WHERE message<? AND captured>=?"
-        + (channel.isEmpty() ? "" : " AND EXISTS(SELECT 1 FROM tasks t WHERE t.message=e.message AND t.channel=?)")
+        + (channel.isEmpty() && state.isEmpty() ? "" :
+            " AND EXISTS(SELECT 1 FROM tasks t WHERE t.message=e.message"
+                + (channel.isEmpty() ? "" : " AND t.channel=?")
+                + (state.isEmpty() ? "" : " AND t.state=?") + ")")
         + (search.isEmpty() ? "" : " AND instr(lower(source||' '||title||' '||pkg),lower(?))>0")
         + (kind.isEmpty() ? "" : " AND kind=?")
-        + (state.isEmpty() ? "" : " AND EXISTS(SELECT 1 FROM tasks t WHERE t.message=e.message AND t.state=?)")
         + " ORDER BY message DESC LIMIT 40";
     java.util.ArrayList<String> args = new java.util.ArrayList<>();
     args.add(String.valueOf(before));
     args.add(String.valueOf(from));
     if (!channel.isEmpty()) args.add(channel);
+    if (!state.isEmpty()) args.add(state);
     if (!search.isEmpty()) args.add(search);
     if (!kind.isEmpty()) args.add(kind);
-    if (!state.isEmpty()) args.add(state);
     try (Cursor c = db.rawQuery(sql,args.toArray(new String[0]))) {
       while (c.moveToNext()) rows.put(new JSONObject()
           .put("id",c.getLong(0)).put("kind",c.getString(1))

@@ -166,6 +166,8 @@ public final class SmsSource implements AutoCloseable {
     scans++;
     boolean first = !db.get("initialized", "false").equals("true");
     long high = db.value("max_id"), now = System.currentTimeMillis();
+    // 去重记录过期后，仍留在收件箱里的老短信只能作为历史；数据库恢复也可能给它分配新 ID。
+    long oldestAllowed = now - cfg.retention.getInt("dedup_days") * 86400000L;
     long snapshot = 0;
     try (Cursor top = bridge.query(new String[] {"_id"}, null, null, "_id DESC LIMIT 1")) {
       if (top != null && top.moveToFirst()) snapshot = top.getLong(0);
@@ -184,7 +186,10 @@ public final class SmsSource implements AutoCloseable {
     db.begin();
     try {
       // 首次只跳过快照中的旧短信。入队和采集进度放在同一事务中，失败后一并回滚。
-      for (StateDb.Sms s : rows) if (db.add(s, cfg, first && s.providerId <= snapshot)) added++;
+      for (StateDb.Sms s : rows) {
+        if (s.date <= oldestAllowed) continue;
+        if (db.add(s, cfg, first && s.providerId <= snapshot)) added++;
+      }
       db.put("initialized", "true");
       db.put("max_id", "" + max);
       db.put("capture_wall", "" + now);

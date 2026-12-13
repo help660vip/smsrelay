@@ -27,12 +27,14 @@ while [ "$(getprop sys.boot_completed)" != 1 ] || ! user_unlocked; do
   fi
   if [ "$n" -ge 90 ]; then
     printf '%s\n' 'startup_wait_timeout; unlock then use start' > "$state_file"
+    # K40 上由 Shell 发自己名下的普通通知。该 ROM 拒绝 Shell 为 android 包创建跳转意图。
+    su 2000 -c 'cmd notification post -t "smsrelay 开机恢复" smsrelay-boot "等待首次解锁已超时。请解锁并打开 KsuWebUI 或 Magisk 操作菜单恢复服务。"' >/dev/null 2>&1
     exit 0
   fi
   sleep 2
   n=$((n+1))
 done
 if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then exit 0; fi
-rm -f "$state_file"
+printf '%s\n' startup_initializing > "$state_file"
 export CLASSPATH="$MODDIR/smsrelay.jar"
 nohup /system/bin/app_process /system/bin --nice-name=smsrelay-supervise dev.smsrelay.Main supervise /data/adb/smsrelay >/dev/null 2>&1 </dev/null &

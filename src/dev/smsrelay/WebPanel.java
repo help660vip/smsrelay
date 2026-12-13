@@ -44,6 +44,10 @@ final class WebPanel {
     switch(operation(req)) {
       case "status":
       case "start": return core.status();
+      case "stop":
+        if (!req.optBoolean("confirmed")) throw new IllegalArgumentException("stop_confirmation_required");
+        core.command("stop");
+        return new JSONObject().put("stopping", true);
       case "dashboard": return new JSONObject().put("status",core.status()).put("settings",settings());
       case "settings": return settings();
       case "save": return save(req);

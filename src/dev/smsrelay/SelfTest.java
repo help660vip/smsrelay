@@ -199,6 +199,20 @@ public final class SelfTest {
       fake.rows.add(sms(1002, "batch"));
       source.scan();
       check(db.pending() >= 4, "batch arrivals queued");
+      long pending = db.pending();
+      StateDb.Sms stale = sms(1003, "SMSRELAY_TEST restored history");
+      stale.date -= (cfg.retention.getInt("dedup_days") + 2L) * 86400000L;
+      fake.rows.add(stale);
+      db.cleanup(cfg);
+      source.scan();
+      check(db.pending() == pending, "old inbox row outside dedup window cannot be queued");
+      long mixed = count(db, "SELECT id FROM messages WHERE provider_id=1001");
+      db.db.execSQL("UPDATE tasks SET state=CASE WHEN channel='smtp' THEN 'FAILED' ELSE 'SUCCEEDED' END WHERE message=?",
+          new Object[]{mixed});
+      check(db.history.list("sms","FAILED",Long.MAX_VALUE,0,"wecom","").length()==0,
+          "channel and state must match the same task");
+      check(db.history.list("sms","FAILED",Long.MAX_VALUE,0,"smtp","").length()==1,
+          "failed SMTP task remains visible");
       source.close();
     }
     try {
@@ -207,6 +221,18 @@ public final class SelfTest {
     } catch (JSONException expected) {
       check(true, "invalid JSON rejected without applying");
     }
+    File stopped = new File(home, "offline-panel");
+    new File(stopped,"run").mkdirs();
+    new File(stopped,"logs").mkdirs();
+    Logger.atomic(new File(stopped,"run/last-error.txt"),"startup_wait_timeout; unlock then use start");
+    Logger.atomic(new File(stopped,"logs/service.log"),"0|date|INFO|started\n0|date|WARN|test_warning\n");
+    JSONObject offline = Main.offlineWeb(stopped,new JSONObject().put("op","dashboard")).getJSONObject("status");
+    check(!offline.getBoolean("running") && offline.getString("reason").equals("startup_wait_timeout"),
+        "offline dashboard distinguishes timeout from normal stop");
+    String warnings = Main.offlineWeb(stopped,new JSONObject().put("op","logs")).getString("text");
+    check(warnings.contains("test_warning") && !warnings.contains("started"), "offline log filtering");
+    check(Main.offlineWeb(stopped,new JSONObject().put("op","export")).getString("text").contains("startup_wait_timeout"),
+        "offline diagnostic includes boot reason");
     File logs = new File(home, "log-test");
     logs.mkdirs();
     JSONObject raw = new JSONObject(cfg.raw.toString());

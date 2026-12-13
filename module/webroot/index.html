@@ -95,6 +95,18 @@ const errors={service_offline:"后台服务未运行",bad_request:"无法读取�
 const view=$("#view");
 let page="overview", status=null, settings=null, apps=null, bridge,
   busy=false, queuedPage=null, draft=null, filters={kind:"",state:"",channel:"",search:"",from:0}, before=null;
+// 页面缓存只留在当前 WebView 内存。关闭页面后，草稿和历史摘要随之释放。
+let parkedRules=null, parkedDirty=false, historyCache=null, historyRead=0, logRead=0;
+const logCache=new Map();
+const cacheMs=15000;
+const offlineReasons={
+  startup_wait_timeout:"开机等待首次解锁已超时。现在可以手动恢复。",
+  startup_waiting_for_unlock:"开机正在等待首次解锁。",
+  crash_limit_reached:"后台连续退出，自动重试已停止。",
+  startup_failed:"上次初始化失败，请查看运行日志。",
+  startup_initializing:"已进入初始化阶段，尚未确认监听就绪。",
+  stopped:"后台当前已停止。"
+};
 const text=(v)=>v==null?"":String(v);
 function esc(v){return text(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 const tr=v=>terms[v] || v || "—";
@@ -154,16 +166,21 @@ async function call(payload){
 function btn(label,action,primary=false){return '<button class="btn'+(primary?' primary':'')+'" data-action="'+action+'">'+label+'</button>';}
 function renderHeader(){
   $("#version").textContent=status?.version?"v"+status.version:"";
-  $("#summary").textContent=status?.running?"后台正在运行 · "+(status.online?"网络可用":"等待网络"):"后台状态未就绪";
-  $("#pending").textContent=status?((status.queue?.PENDING||0)+(status.queue?.SENDING||0)):"—";
+  $("#summary").textContent=status?.running?"后台正在运行 · "+(status.online?"网络可用":"等待网络"):status?"后台已停止":"状态读取失败";
+  $("#pending").textContent=status?.queue?((status.queue?.PENDING||0)+(status.queue?.SENDING||0)):"—";
   if(status?.queue?.HELD)$("#summary").textContent+=" · "+status.queue.HELD+" 项暂缓";
-  $("#failed").textContent=status?(status.queue?.FAILED||0):"—";
+  $("#failed").textContent=status?.queue?(status.queue.FAILED||0):"—";
 }
 function healthText(h){return !h?.enabled?"功能已关闭":h?.listener?.startsWith("unavailable")?"系统监听不可用":tr(h?.listener);}
 function channelText(rule){return ["wecom","smtp"].filter(x=>rule?.[x]).map(x=>names[x]+(settings?.[x]?.enabled?"":"（渠道关闭）")).join("、")||"未选渠道";}
 function overview(){
-  if(!status){view.innerHTML='<section class="card empty">可通过下方按钮启动模块后台。<div class="spaced">'+btn("启动服务","start",true)+'</div></section>';return;}
-  view.innerHTML='<section class="section"><div class="section-head"><h2>功能与监听</h2>'+btn("检查监听","listeners")+'</div><div class="card">'
+  if(!status){view.innerHTML='<section class="card empty">请通过「刷新状态」读取后台状态。</section>';return;}
+  if(!status.running){
+    view.innerHTML='<section class="card empty">'+esc(offlineReasons[status.reason]||offlineReasons.stopped)
+      +'<div class="toolbar spaced">'+btn("启动服务","start",true)+'<button class="btn" data-page="logs">查看运行日志</button></div></section>';
+    return;
+  }
+  view.innerHTML='<section class="section"><div class="section-head"><h2>功能与监听</h2><div class="toolbar">'+btn("检查监听","listeners")+btn("停止服务","stop")+'</div></div><div class="card">'
     +kindKeys.map(k=>{const h=status.health?.[k],r=settings?.routing?.[k];return '<div class="line"><div><strong>'+names[k]+'</strong><small>'
       +esc(channelText(r))+'</small><small>最近事件　'+esc(when(h?.last_event))+(k==="call"&&h?.watched_subscriptions?" · "+h.ready_subscriptions+"/"+h.watched_subscriptions+" 个订阅就绪":"")+'</small></div><div class="end"><button class="switch" role="switch" aria-label="'+names[k]+'" aria-checked="'+!!h?.enabled+'" data-action="toggle-'+k+'" '+(!r?'disabled':'')+'>'
       +(h?.enabled?'已开启':'已关闭')+'</button><small class="'+(h?.listener==="ready"&&h?.enabled?"good":h?.enabled?"bad":"unknown")+'">'+esc(healthText(h))+'</small></div></div>';}).join("")
@@ -258,6 +275,7 @@ async function save(changes){
     if(!confirm("这次修改将使 "+reply.count+" 个待发任务暂停。旧内容不会改发到新地址。继续保存？"))return;
     reply=await call({...payload,confirm_hold:true});
   }
+  parkedRules=null;parkedDirty=false;historyCache=null;logCache.clear();
   settings=reply;
   status=reply.status;
   renderHeader();
@@ -274,11 +292,15 @@ function history(){
     +'</div><div class="card spaced" id="history-list"></div><div class="spaced" id="more-wrap"></div></section>';
   if(filters.from)$("#filter-since").value=new Date(filters.from).toLocaleDateString("sv-SE");
 }
-async function loadHistory(append=false){
+async function loadHistory(append=false,useCache=false){
   const list=$("#history-list");if(!list)return;
   if(!append)before=null;
-  const reply=await call({op:"history",...filters,...(before?{before}:{})});
-  const rows=reply.rows||[];
+  const requestId=++historyRead,key=JSON.stringify(filters);
+  const hit=useCache && historyCache?.key===key && performance.now()-historyCache.at<cacheMs;
+  if(!append)list.textContent="正在读取收发记录…";
+  const rows=hit?historyCache.rows:(await call({op:"history",...filters,...(before?{before}:{})})).rows||[];
+  if(requestId!==historyRead || !list.isConnected)return;
+  if(!append&&!hit)historyCache={key,rows,at:performance.now()};
   const content=rows.map(r=>'<button class="line history-row" data-action="detail-'+r.id+'"><div><strong>'
       +esc(r.title||r.source||names[r.kind])+'</strong><small>'+esc(names[r.kind]||(r.kind==='test'?'渠道测试':r.kind))+(r.synthetic&&r.kind!=='test'?' · 测试':'')+' · '+esc(when(r.captured))+'</small></div><span class="end">'
      +esc(r.states?r.states.split(",").map(tr).join(" / "):tr(r.decision))+'</span></button>').join("");
@@ -312,16 +334,45 @@ function showExport(title,r) {
 }
 async function renderLogs(){
   view.innerHTML='<section class="section"><div class="section-head"><h2>运行日志</h2>'+btn("导出脱敏诊断","export")+'</div><div class="toolbar">'
-    +box("仅告警和错误","warnings",true)+btn("刷新日志","log-refresh")+'</div><pre class="log spaced" id="log"></pre></section>';
-  await loadLogs();
+    +box("仅告警和错误","warnings",warningsOnly)+btn("刷新日志","log-refresh")+'</div><pre class="log spaced" id="log">正在读取日志…</pre></section>';
+  await loadLogs(true);
 }
-async function loadLogs(){const r=await call({op:"logs",warnings:$("#warnings").checked});$("#log").textContent=r.text||"暂无日志。";}
+let warningsOnly=true;
+async function loadLogs(useCache=false){
+  const target=$("#log"),requestId=++logRead,warnings=$("#warnings").checked;
+  const cached=logCache.get(warnings);
+  if(useCache && cached && performance.now()-cached.at<cacheMs){target.textContent=cached.text;return;}
+  const r=await call({op:"logs",warnings});
+  if(requestId!==logRead || !target.isConnected)return;
+  target.textContent=r.text||"没有匹配的日志。";
+  logCache.set(warnings,{at:performance.now(),text:target.textContent});
+}
+function confirmDiscard(){
+  const dirty=parkedDirty||(page==="rules"&&$("#sms-keywords")&&Object.keys(readChanges()).length>0);
+  if(dirty&&!confirm("规则有未保存的修改。要放弃这些修改吗？"))return false;
+  parkedRules=null;parkedDirty=false;return true;
+}
 async function changePage(target){
-  page=target;document.querySelectorAll(".nav-tab").forEach(x=>x.setAttribute("aria-current",x.dataset.page===page?"page":"false"));
+  if(target===page)return;
+  if(page==="rules"&&$("#sms-keywords")){
+    parkedDirty=Object.keys(readChanges()).length>0;
+    parkedRules=document.createDocumentFragment();
+    while(view.firstChild)parkedRules.appendChild(view.firstChild);
+  }
+  page=target;showMsg("");document.querySelectorAll(".nav-tab").forEach(x=>x.setAttribute("aria-current",x.dataset.page===page?"page":"false"));
   if(page==="overview")overview();
-  if(page==="rules")renderRules();
-  if(page==="history"){history();await loadHistory();}
+  if(page==="rules"){
+    if(parkedRules){view.replaceChildren(parkedRules);parkedRules=null;parkedDirty=false;}
+    else renderRules();
+  }
+  if(page==="history"){
+    if(status && !status.running){view.innerHTML='<p class="card empty">后台已停止。运行日志仍可查看。</p>';return;}
+    history();await loadHistory(false,true);
+  }
   if(page==="logs")await renderLogs();
+}
+function navigate(target){
+  changePage(target).catch(e=>{if(page===target)showMsg(e.message||"页面读取失败。",true);});
 }
 async function load(){
   const dashboard=await call({op:"dashboard"});
@@ -331,15 +382,28 @@ async function load(){
   if(page==="rules")renderRules();
 }
 async function action(a){
-  if(a==="refresh"||a==="start"){if(a==="start")await call({op:"start"});await load();return;}
+  if(a==="refresh"||a==="start"){
+    if(!confirmDiscard())return;
+    logCache.clear();historyCache=null;
+    if(a==="start")await call({op:"start"});
+    await load();return;
+  }
+  if(a==="stop"){
+    if(!confirm("停止后会暂停监听和发送，现有待发任务会保留。确定停止吗？"))return;
+    if(!confirmDiscard())return;
+    await call({op:"stop",confirmed:true});
+    historyCache=null;logCache.clear();
+    await load();return;
+  }
   if(a==="listeners"){status=await call({op:"listeners"});overview();return;}
   if(a.startsWith("toggle-")){
+    if(!confirmDiscard())return;
     const k=a.slice(7),r=settings.routing[k];
     const change={};for(const f of ["enabled","wecom","smtp"])change["routing."+k+"."+f]=f==="enabled"?!r.enabled:r[f];
     await save(change);return;
   }
   if(a==="save"){await save(readChanges());return;}
-  if(a==="apps"){apps=(await call({op:"apps"})).apps;renderApps();return;}
+  if(a==="apps"){if(!apps)apps=(await call({op:"apps"})).apps;renderApps();return;}
   if(a==="filter"){
     for(const k of ["kind","state","channel","search"])filters[k]=$("#filter-"+k).value;
     filters.from=$("#filter-since").value?new Date($("#filter-since").value+"T00:00:00").getTime():0;
@@ -348,7 +412,7 @@ async function action(a){
   if(a==="older"){await loadHistory(true);return;}
   if(a.startsWith("detail-")){await showDetail(Number(a.slice(7)));return;}
   if(a==="close-detail"){$("#detail").close();return;}
-  if(a.startsWith("retry-")){await call({op:"retry",id:Number(a.slice(6))});await showDetail(Number($("#detail").dataset.id));showMsg("已重新进入队列。");return;}
+  if(a.startsWith("retry-")){historyCache=null;logCache.clear();await call({op:"retry",id:Number(a.slice(6))});await showDetail(Number($("#detail").dataset.id));showMsg("已重新进入队列。");return;}
   if(a==="log-refresh"){await loadLogs();return;}
   if(a==="export"){showExport("脱敏诊断",await call({op:"export"}));return;}
   if(a.startsWith("share-")){showExport("脱敏记录",await call({op:"share",id:Number(a.slice(6))}));return;}
@@ -358,6 +422,7 @@ async function action(a){
       title:$("#sample-title").value,body:$("#sample-body").value};
     if(a==="test"&&!confirm("测试会向当前规则选择的渠道发送一条模拟消息。继续？"))return;
     const r=await call({...sample,confirmed:a==="test"});
+    if(a==="test"){historyCache=null;logCache.clear();}
     const out=$("#preview-result");out.hidden=false;
     out.textContent=(r.id?"已入队，记录 #"+r.id:r.decision==="queued"?"符合规则 · 仅预览":tr(r.decision))+(r.channels.length?" · "+r.channels.map(k=>names[k]).join("、"):"")
       +"\n\n"+r.title+"\n"+r.body;
@@ -371,7 +436,7 @@ async function guard(work){
   finally{
     busy=false;view.setAttribute("aria-busy","false");
     if($("#banner").textContent==="处理中…")showMsg("");
-    if(queuedPage){const next=queuedPage;queuedPage=null;guard(()=>changePage(next));}
+    if(queuedPage){const next=queuedPage;queuedPage=null;navigate(next);}
   }
 }
 document.addEventListener("click",e=>{
@@ -379,19 +444,24 @@ document.addEventListener("click",e=>{
   if(el.id==="refresh"){guard(()=>action("refresh"));return;}
   if(el.dataset.page){
     if(busy)queuedPage=el.dataset.page;
-    else guard(()=>changePage(el.dataset.page));
+    else navigate(el.dataset.page);
     return;
   }
   if(el.dataset.action)guard(()=>action(el.dataset.action));
 });
 document.addEventListener("change",e=>{
+  if(e.target.id==="warnings"){
+    warningsOnly=e.target.checked;
+    loadLogs(true).catch(err=>{if(page==="logs")showMsg(err.message,true);});return;
+  }
   const pkg=e.target.dataset.app;if(!pkg||!draft)return;
   const set=new Set(draft.routing.notification.apps||[]);
   if(e.target.checked)set.add(pkg);else set.delete(pkg);
   draft.routing.notification.apps=Array.from(set);
   const count=$("#app-count");if(count)count.textContent=String(set.size);
 });
-overview();guard(load);
+overview();
+load().catch(err=>{renderHeader();showMsg(err.message||"读取状态失败。",true);});
 }());
 </script>
 </body>

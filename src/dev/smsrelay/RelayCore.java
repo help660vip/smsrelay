@@ -47,7 +47,7 @@ public final class RelayCore implements AutoCloseable {
     h = handler;
     cfg = loadEffective(dir);
     log = new Logger(home, cfg);
-    log.log("INFO", "starting smsrelay 0.2.1");
+    log.log("INFO", "starting smsrelay 0.2.2-rc1");
     db = new StateDb(home);
     db.cleanup(cfg);
     device = new Device(h);
@@ -369,7 +369,7 @@ public final class RelayCore implements AutoCloseable {
         .put("pid", android.os.Process.myPid())
         .put("instance", instance)
         .put("running", true)
-        .put("version", "0.2.1")
+        .put("version", "0.2.2-rc1")
         .put("enabled", Routing.enabled(cfg,"sms"))
         .put("health", new JSONObject()
             .put("sms", health("sms",source.registered() ? "ready" : "disconnected"))

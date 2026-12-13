@@ -70,8 +70,10 @@ public final class Main {
             if ("start".equals(request.optString("op"))) {
               reply = await(home);
               if (!reply.startsWith("{")) reply = WebPanel.error("service_offline").toString();
-            } else reply = WebPanel.error("service_offline").toString();
+            } else reply = offlineWeb(home, request).toString();
           }
+          if ("stop".equals(request.optString("op")) && new org.json.JSONObject(reply).optBoolean("stopping"))
+            waitStopped(home);
           System.out.println(reply);
         } catch (Exception bad) { System.out.println(WebPanel.error("bad_request")); }
         return;
@@ -112,6 +114,8 @@ public final class Main {
                   },
                   "smsrelay-exit"));
       Logger.atomic(new File(run, "ready.json"), core.status().toString());
+      // 只有本次实例完成初始化，才能清除上一次开机失败的记录。
+      new File(run, "last-error.txt").delete();
       Looper.loop();
       ctl.close();
       core.close();
@@ -239,6 +243,28 @@ public final class Main {
       }
     }
     throw new IOException("stop not confirmed");
+  }
+
+  // 控制套接字不可用时只做本地诊断。页面不取旧 ready.json 充当实时状态。
+  static org.json.JSONObject offlineWeb(File home, org.json.JSONObject request) throws Exception {
+    File marker = new File(home, "run/last-error.txt");
+    String detail = marker.isFile() ? Config.read(marker) : "";
+    String reason = "stopped";
+    for (String known : new String[]{"startup_wait_timeout", "startup_waiting_for_unlock",
+        "crash_limit_reached", "startup_initializing", "startup_failed"}) {
+      if (detail.startsWith(known)) { reason = known; break; }
+    }
+    org.json.JSONObject status = new org.json.JSONObject().put("running", false).put("reason", reason);
+    org.json.JSONObject result = new org.json.JSONObject();
+    switch (request.optString("op")) {
+      case "dashboard": return result.put("status", status);
+      case "status": return status;
+      case "logs": return result.put("text", Control.tail(home, request.optBoolean("warnings", true)));
+      case "export":
+        String path = Control.export(home, status.toString());
+        return result.put("path", path).put("text", Config.read(new File(path)));
+      default: return WebPanel.error("service_offline");
+    }
   }
 
   static String offline(File home, String command) throws Exception {
