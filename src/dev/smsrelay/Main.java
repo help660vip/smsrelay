@@ -185,7 +185,11 @@ public final class Main {
       discard(p.getInputStream());
       discard(p.getErrorStream());
       int result = p.waitFor();
-      if (result == 0 || result == 78) break;
+      if (result == 0) break;
+      if (result == 78) {
+        notifyStopped("init_failed");
+        break;
+      }
       long now = SystemClock.elapsedRealtime();
       if (now - window > 600000) {
         failures = 0;
@@ -195,9 +199,22 @@ public final class Main {
         Logger.atomic(
             new File(home, "run/last-error.txt"),
             "crash_limit_reached:3/10min; manual restart required");
+        notifyStopped("crash_limit");
         break;
       }
       Thread.sleep(failures * 2000L); // 子进程异常退出后才按失败次数稍等再重启。
+    }
+  }
+
+  private static void notifyStopped(String reason) {
+    File script = new File(module(), "notify-stopped.sh");
+    if (!script.isFile()) return;
+    try {
+      new ProcessBuilder("/system/bin/sh", script.getAbsolutePath(), reason).start().waitFor();
+    } catch (IOException ignored) {
+      // 告警只是提示；启动错误已留在 run/last-error.txt。
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -245,6 +262,17 @@ public final class Main {
     throw new IOException("stop not confirmed");
   }
 
+  // 只在用户读取概览时检查已有守护模块的标志和日志时间，不把旧 PID 文件当成存活证明。
+  static org.json.JSONObject externalGuard(File home) throws org.json.JSONException {
+    File adb = home.getParentFile();
+    File guard = new File(adb, "modules/smsrelay_guard");
+    if (!new File(guard, "module.prop").isFile()) return null;
+    String state = new File(guard, "remove").exists() ? "removing" :
+        new File(guard, "disable").exists() ? "disabled" : "installed";
+    return new org.json.JSONObject().put("state", state)
+        .put("log_mtime", new File(adb, "smsrelay-guard/guard.log").lastModified());
+  }
+
   // 控制套接字不可用时只做本地诊断。页面不取旧 ready.json 充当实时状态。
   static org.json.JSONObject offlineWeb(File home, org.json.JSONObject request) throws Exception {
     File marker = new File(home, "run/last-error.txt");
@@ -257,7 +285,7 @@ public final class Main {
     org.json.JSONObject status = new org.json.JSONObject().put("running", false).put("reason", reason);
     org.json.JSONObject result = new org.json.JSONObject();
     switch (request.optString("op")) {
-      case "dashboard": return result.put("status", status);
+      case "dashboard": return result.put("status", status).put("external_guard", externalGuard(home));
       case "status": return status;
       case "logs": return result.put("text", Control.tail(home, request.optBoolean("warnings", true)));
       case "export":

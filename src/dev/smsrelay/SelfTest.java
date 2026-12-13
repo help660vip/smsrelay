@@ -233,6 +233,24 @@ public final class SelfTest {
     check(warnings.contains("test_warning") && !warnings.contains("started"), "offline log filtering");
     check(Main.offlineWeb(stopped,new JSONObject().put("op","export")).getString("text").contains("startup_wait_timeout"),
         "offline diagnostic includes boot reason");
+    File guardRoot = new File(home, "guard-layout");
+    File module = new File(guardRoot, "modules/smsrelay_guard");
+    File relayData = new File(guardRoot, "smsrelay");
+    check(Main.externalGuard(relayData)==null, "missing companion guard is omitted");
+    if (!module.mkdirs()) throw new IOException("could not create synthetic guard layout");
+    Logger.atomic(new File(module,"module.prop"),"id=smsrelay_guard");
+    JSONObject guard = Main.externalGuard(relayData);
+    check(guard.getString("state").equals("installed") && guard.getLong("log_mtime")==0,
+        "installed guard without a log does not imply running");
+    new File(module, "disable").createNewFile();
+    check(Main.externalGuard(relayData).getString("state").equals("disabled"), "guard disable marker");
+    new File(module, "remove").createNewFile();
+    File guardLog = new File(guardRoot, "smsrelay-guard/guard.log");
+    guardLog.getParentFile().mkdirs();
+    Logger.atomic(guardLog,"synthetic");
+    guard = Main.externalGuard(relayData);
+    check(guard.getString("state").equals("removing") && guard.getLong("log_mtime")==guardLog.lastModified(),
+        "guard removal takes precedence and file time is preserved");
     File logs = new File(home, "log-test");
     logs.mkdirs();
     JSONObject raw = new JSONObject(cfg.raw.toString());

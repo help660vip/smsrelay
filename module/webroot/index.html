@@ -96,7 +96,7 @@ const view=$("#view");
 let page="overview", status=null, settings=null, apps=null, bridge,
   busy=false, queuedPage=null, draft=null, filters={kind:"",state:"",channel:"",search:"",from:0}, before=null;
 // 页面缓存只留在当前 WebView 内存。关闭页面后，草稿和历史摘要随之释放。
-let parkedRules=null, parkedDirty=false, historyCache=null, historyRead=0, logRead=0;
+let externalGuard=null, parkedRules=null, parkedDirty=false, historyCache=null, historyRead=0, logRead=0;
 const logCache=new Map();
 const cacheMs=15000;
 const offlineReasons={
@@ -173,11 +173,18 @@ function renderHeader(){
 }
 function healthText(h){return !h?.enabled?"功能已关闭":h?.listener?.startsWith("unavailable")?"系统监听不可用":tr(h?.listener);}
 function channelText(rule){return ["wecom","smtp"].filter(x=>rule?.[x]).map(x=>names[x]+(settings?.[x]?.enabled?"":"（渠道关闭）")).join("、")||"未选渠道";}
+function guardSummary(){
+  if(!externalGuard)return "";
+  const state={installed:"已安装",disabled:"已标记停用",removing:"已标记移除"}[externalGuard.state]||"未知";
+  return '<aside class="card split spaced"><strong>SMSRelay 守护 · '+state+'</strong><small>'
+    +(externalGuard.log_mtime?"守护日志最后写入　"+esc(when(externalGuard.log_mtime)):"暂无守护日志")
+    +'</small></aside>';
+}
 function overview(){
   if(!status){view.innerHTML='<section class="card empty">请通过「刷新状态」读取后台状态。</section>';return;}
   if(!status.running){
     view.innerHTML='<section class="card empty">'+esc(offlineReasons[status.reason]||offlineReasons.stopped)
-      +'<div class="toolbar spaced">'+btn("启动服务","start",true)+'<button class="btn" data-page="logs">查看运行日志</button></div></section>';
+      +'<div class="toolbar spaced">'+btn("启动服务","start",true)+'<button class="btn" data-page="logs">查看运行日志</button></div></section>'+guardSummary();
     return;
   }
   view.innerHTML='<section class="section"><div class="section-head"><h2>功能与监听</h2><div class="toolbar">'+btn("检查监听","listeners")+btn("停止服务","stop")+'</div></div><div class="card">'
@@ -186,7 +193,7 @@ function overview(){
       +(h?.enabled?'已开启':'已关闭')+'</button><small class="'+(h?.listener==="ready"&&h?.enabled?"good":h?.enabled?"bad":"unknown")+'">'+esc(healthText(h))+'</small></div></div>';}).join("")
     +'</div></section><section class="section"><div class="section-head"><h2>通道</h2></div><div class="card">'
     +["wecom","smtp"].map(k=>'<div class="line"><div><strong>'+names[k]+'</strong><small>'+ (k==="smtp"?"邮件提交后以服务器响应为准":"机器人业务响应确认发送")+'</small></div><span>'+ (settings?.[k]?.enabled?"已启用":"未启用")+'</span></div>').join("")
-    +'</div></section>';
+    +'</div></section>'+guardSummary();
 }
 function labelField(title,id,value="",attr="",type="text"){
   return '<label class="field">'+title+'<input type="'+type+'" id="'+id+'" value="'+esc(value)+'" '+attr+'></label>';
@@ -376,7 +383,7 @@ function navigate(target){
 }
 async function load(){
   const dashboard=await call({op:"dashboard"});
-  status=dashboard.status;settings=dashboard.settings;
+  status=dashboard.status;settings=dashboard.settings;externalGuard=dashboard.external_guard;
   renderHeader();
   if(page==="overview")overview();
   if(page==="rules")renderRules();
