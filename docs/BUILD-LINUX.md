@@ -50,7 +50,7 @@ python3 scripts/test-host.py \
 
 测试不联网获取依赖。缺少 JDK、Android/邮件/JSON JAR、Node 或指定版本 jsdom 会明确失败。`--node` 可指定 Node 可执行文件；只有显式 `--skip-web-race` 或 `--skip-web` 才跳过相应套件，报告会列出跳过项，不能宣称全量测试通过。
 
-目前自动运行 RulesTest、SampleMailTest、MaintenanceTest、LifecycleTest、QueueConfigTest、WebUiTest 和 WebUiRaceTest。生命周期测试只验证状态/重试策略，队列配置测试只使用合成 JSON 和纯设置合并逻辑，不打开数据库或执行渠道发送。第一阶段只用 Android SDK 和邮件依赖将生产源码编译到独立 `build/host-<随机串>/classes-production`，不让测试桩掩盖真实 Android 接口；第二阶段才将测试与桩编译到 `classes-host`。运行时 host classes 前置于 production classes，主机 JSON 前置于 Android SDK Stub。测试读取公开配置模板的副本，合成日志和临时配置均位于该运行目录；不会运行 Android Main/SelfTest 或 LogTailBench。WebUI 测试和工程 HTML 也复制到独立运行目录并记录哈希，以虚构响应运行 Node VM/jsdom，不连接设备桥接。新增 Java 测试会被编译，但新入口必须审查后加入明确运行清单，不自动执行任意 `main`。
+目前自动运行 RulesTest、SampleMailTest、SmsMailTest、AutoMailTest、MaintenanceTest、LifecycleTest、QueueConfigTest、WebUiTest 和 WebUiRaceTest。AutoMailTest直接调用生产SMTP邮件构造、序列化并解析MIME，不建立网络连接；SmsMailTest验证真实短信模板而非仅模拟模板。生命周期测试只验证状态/重试策略，队列配置测试只使用合成 JSON 和纯设置合并逻辑，不打开数据库或执行渠道发送。第一阶段只用 Android SDK 和邮件依赖将生产源码编译到独立 `build/host-<随机串>/classes-production`，不让测试桩掩盖真实 Android 接口；第二阶段才将测试与桩编译到 `classes-host`。运行时 host classes 前置于 production classes，主机 JSON 前置于 Android SDK Stub。测试读取公开配置模板的副本，合成日志和临时配置均位于该运行目录；不会运行 Android Main/SelfTest 或 LogTailBench。WebUI 测试和工程 HTML 也复制到独立运行目录并记录哈希，以虚构响应运行 Node VM/jsdom，不连接设备桥接。新增 Java 测试会被编译，但新入口必须审查后加入明确运行清单，不自动执行任意 `main`。
 
 通过会输出 `HOST_TESTS_OK` 和 `test-report.json`。主机通过只证明合成回归结果，不等同于 Android 权限、首次解锁、重启自启、OEM 后台限制、真实发送或长待机验收。
 
@@ -61,7 +61,7 @@ Android shell 与这里的 Ubuntu/JDK 构建环境不同。维护者在本机真
 ## 安装包核对与独立设备夹具
 
 ```sh
-python3 scripts/check-package.py build/linux-<本轮目录>/smsrelay-0.2.2-rc3.zip
+python3 scripts/check-package.py build/linux-<本轮目录>/smsrelay-0.2.2-rc4.zip
 python3 scripts/build-device-tests.py --tools "$TOOLS" --jdk "$JDK"
 ```
 

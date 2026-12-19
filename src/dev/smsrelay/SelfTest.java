@@ -266,7 +266,37 @@ public final class SelfTest {
       check(task.attempt==1&&count(atomic,"SELECT COUNT(*) FROM tasks WHERE id="+task.id
           +" AND state='SENDING' AND attempt=1")==1
           &&count(atomic,"SELECT COUNT(*) FROM relay_steps WHERE state='sending'")==1,
-          "sending state and timeline commit together after failure is removed");
+           "sending state and timeline commit together after failure is removed");
+     }
+    File mailHome=new File(home,"automatic-mail");mailHome.mkdirs();
+    try(StateDb mailDb=new StateDb(mailHome)) {
+      StateDb.Sms sms=sms(901,"SMSRELAY_TEST 虚构验证码482913\n<原文>&");
+      sms.number="TEST_SIM_NUMBER";sms.carrier="TEST_CARRIER";sms.slot=2;
+      mailDb.add(sms,cfg,false);
+      StateDb.Task task=mailDb.due(System.currentTimeMillis()+1000,"t.channel='smtp'");
+      JSONObject meta=mailDb.smsMailMetadata(task);
+      check(meta!=null&&meta.getString("body").equals(sms.body)&&meta.getInt("slot")==2
+          &&meta.getString("receiver").equals(sms.number)&&meta.getString("carrier").equals(sms.carrier),
+          "automatic SMTP metadata comes from Provider SMS and retains receiving SIM");
+      String payload=task.payload,settings=task.settings;
+      JSONObject job=new JSONObject().put("message_id","synthetic-auto-mail").put("kind",task.kind)
+          .put("payload",payload).put("relay_marker",mailDb.marker).put("sms_meta",meta);
+      javax.mail.internet.MimeMessage mail=SendWorker.prepareSmtp(new Config(task.settings),job);
+      ByteArrayOutputStream wire=new ByteArrayOutputStream();mail.writeTo(wire);
+      javax.mail.internet.MimeMessage parsed=new javax.mail.internet.MimeMessage(mail.getSession(),
+          new ByteArrayInputStream(wire.toByteArray()));
+      javax.mail.internet.MimeMultipart autoMailParts=(javax.mail.internet.MimeMultipart)parsed.getContent();
+      check(parsed.isMimeType("multipart/alternative")&&autoMailParts.getCount()==2
+          &&autoMailParts.getBodyPart(1).isMimeType("text/html"),"real SMTP constructor serializes HTML alternative on Android");
+      check(autoMailParts.getBodyPart(0).getContent().toString().replace("\r\n","\n").equals(payload)
+          &&task.payload.equals(payload)&&task.settings.equals(settings),"automatic HTML preserves exact plain payload and task snapshot");
+      check(mailDb.smsMailMetadata(mailDb.due(System.currentTimeMillis()+1000,"t.channel='wecom'"))==null,
+          "automatic mail metadata never changes WeCom tasks");
+      mailDb.db.execSQL("UPDATE relay_events SET receiver='not-json'");
+      check(mailDb.smsMailMetadata(task)==null,"invalid old receiver metadata falls back without losing payload");
+      mailDb.db.execSQL("DELETE FROM relay_events");job.remove("sms_meta");
+      check(mailDb.smsMailMetadata(task)==null&&SendWorker.prepareSmtp(new Config(task.settings),job)
+          .isMimeType("multipart/alternative"),"old SMS tasks without retained history still get safe HTML and plain alternatives");
     }
     String warnings = Main.offlineWeb(stopped,new JSONObject().put("op","logs")).getString("text");
     check(warnings.contains("test_warning") && !warnings.contains("started"), "offline log filtering");

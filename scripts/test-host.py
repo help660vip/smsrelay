@@ -62,7 +62,7 @@ def main():
         build.compile_java(jdk, tests, host_classes, [production_classes, *cp])
         executed = []
         # Deliberately do not launch Main, SelfTest or a device/transport integration test.
-        for name in ("RulesTest", "dev.smsrelay.SampleMailTest", "dev.smsrelay.MaintenanceTest",
+        for name in ("RulesTest", "dev.smsrelay.SampleMailTest", "dev.smsrelay.SmsMailTest", "dev.smsrelay.AutoMailTest", "dev.smsrelay.MaintenanceTest",
                      "dev.smsrelay.LifecycleTest", "dev.smsrelay.QueueConfigTest"):
             build.execute([jdk["java"], "-cp", os.pathsep.join(map(str,
                           [host_classes, production_classes, *cp])), name], cwd=run)

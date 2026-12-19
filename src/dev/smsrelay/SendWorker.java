@@ -31,7 +31,7 @@ public final class SendWorker {
       timeout.setDaemon(true);
       timeout.start();
       if (job.getString("channel").equals("wecom")) wecom(cfg, job.getString("payload"));
-      else smtp(cfg, job);
+      else result.put("mime_type",smtp(cfg, job));
       result.put("success", true).put("permanent", false).put("code", "server_accepted");
     } catch (Exception e) {
       boolean permanent =
@@ -119,10 +119,12 @@ public final class SendWorker {
     }
   }
 
-  static void smtp(Config cfg, JSONObject job) throws Exception {
+  // Production and offline MIME tests use exactly this constructor; it never opens a network connection.
+  static MimeMessage prepareSmtp(Config cfg, JSONObject job) throws Exception {
     String stableId = job.getString("message_id");
     String payload = job.getString("payload");
     boolean sample = job.has("sample_html") && job.has("sample_subject");
+    boolean sms = !sample && "sms".equals(job.optString("kind"));
     JSONObject s = cfg.smtp;
     Properties p = new Properties();
     String prefix = "mail.smtp.";
@@ -138,7 +140,7 @@ public final class SendWorker {
     p.setProperty(prefix + "quitwait", "false");
     javax.activation.MailcapCommandMap map = new javax.activation.MailcapCommandMap();
     map.addMailcap("text/plain;; x-java-content-handler=com.sun.mail.handlers.text_plain");
-    if (sample) SampleMail.register(map);
+    if (sample || sms) SampleMail.register(map);
     javax.activation.CommandMap.setDefaultCommandMap(map);
     Session session = Session.getInstance(p);
     session.setDebug(false);
@@ -155,18 +157,38 @@ public final class SendWorker {
     for (int i = 0; i < to.length(); i++)
       recipients[i] = new InternetAddress(to.getString(i), true);
     m.setRecipients(Message.RecipientType.TO, recipients);
-    m.setSubject(sample ? job.getString("sample_subject") : cfg.raw.optString("message_subject", "smsrelay 新短信"), "UTF-8");
+    String subject=sample ? job.getString("sample_subject") : cfg.raw.optString("message_subject", "smsrelay 新短信");
+    String html=null;
+    if(sms) {
+      JSONObject meta=job.optJSONObject("sms_meta");
+      if(meta!=null) {
+        SmsMail mail=new SmsMail(meta.getString("sender"),meta.getString("body"),meta.getLong("received"),
+            meta.optInt("slot"),meta.optString("receiver","未知"),meta.optString("carrier","未知"));
+        String marker=job.optString("relay_marker","【smsrelay 转发】");
+        subject=marker+" "+mail.subject();
+        html=mail.html(marker,System.currentTimeMillis());
+      } else html=SmsMail.fallbackHtml(payload); // Old pending rows can lack retained structured metadata.
+    }
+    m.setSubject(subject.replace('\r',' ').replace('\n',' '),"UTF-8");
     m.setSentDate(new Date());
     if (sample) SampleMail.apply(m, payload, job.getString("sample_html"));
+    else if(sms) SampleMail.apply(m,payload,html);
     else m.setText(payload, "UTF-8");
     m.saveChanges();
+    return m;
+  }
+
+  static String smtp(Config cfg, JSONObject job) throws Exception {
+    MimeMessage m=prepareSmtp(cfg,job);
+    JSONObject s=cfg.smtp;
     SMTPTransport transport =
         new SMTPTransport(
-            session, new URLName("smtp", s.getString("host"), s.getInt("port"), null, null, null));
+            m.getSession(), new URLName("smtp", s.getString("host"), s.getInt("port"), null, null, null));
     try {
       transport.connect(
           s.getString("host"), s.getInt("port"), s.getString("username"), s.getString("password"));
-      transport.sendMessage(m, recipients);
+      transport.sendMessage(m, m.getAllRecipients());
+      return m.isMimeType("multipart/alternative") ? "multipart/alternative" : "text/plain";
     } finally {
       try {
         transport.close();

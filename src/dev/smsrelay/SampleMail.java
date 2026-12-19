@@ -6,7 +6,7 @@ import javax.mail.internet.MimeBodyPart;
 import javax.mail.internet.MimeMessage;
 import javax.mail.internet.MimeMultipart;
 
-/** 测试邮件同时提供纯文本和 HTML，供不同邮件客户端选择。 */
+/** 真实短信和模拟邮件共用的纯文本/HTML MIME 构造，供不同邮件客户端选择。 */
 final class SampleMail {
   static void register(MailcapCommandMap map) {
     map.addMailcap("text/html;; x-java-content-handler=com.sun.mail.handlers.text_html");

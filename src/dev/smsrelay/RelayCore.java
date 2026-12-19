@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 import org.json.*;
 
 public final class RelayCore implements AutoCloseable {
-  static final String VERSION = "0.2.2-rc3";
+  static final String VERSION = "0.2.2-rc4";
   final File home;
   final Handler h;
   Config cfg;
@@ -245,6 +245,7 @@ public final class RelayCore implements AutoCloseable {
         return;
       }
       final SampleSms sample = db.webSample(task);
+      final JSONObject smsMeta = db.smsMailMetadata(task);
       busy = true;
       db.sending(task);
       startedTask = task;
@@ -264,17 +265,20 @@ public final class RelayCore implements AutoCloseable {
       work.execute(
           () -> {
             boolean ok = false, permanent = false;
-            String code = "worker_error";
+            String code = "worker_error", mime = "";
             try {
               Process p = sender;
               JSONObject request =
                   new JSONObject()
                       .put("channel", task.channel)
+                      .put("kind", task.kind)
+                      .put("relay_marker", db.marker)
                       .put("settings", task.settings)
                       .put("payload", task.payload)
                       .put(
                           "message_id",
-                          Rules.hash(task.message + ":" + task.id + ":" + task.payload));
+                           Rules.hash(task.message + ":" + task.id + ":" + task.payload));
+              if(smsMeta!=null)request.put("sms_meta",smsMeta);
               if (sample != null) {
                 long at = System.currentTimeMillis();
                 request.put("payload", task.payload + "\n" + sample.attempt(at));
@@ -298,15 +302,20 @@ public final class RelayCore implements AutoCloseable {
                 ok = response.getBoolean("success");
                 permanent = response.getBoolean("permanent");
                 code = response.getString("code");
+                mime = response.optString("mime_type", "");
               }
             } catch (Exception e) {
               code = e.getClass().getSimpleName();
             }
             final boolean success = ok, stop = permanent;
             final String result = code;
+            final String format = mime;
             h.post(
                 () -> {
                   h.removeCallbacks(deadline);
+                  if(!done[0]&&!closed&&success&&"smtp".equals(task.channel)
+                      &&("multipart/alternative".equals(format)||"text/plain".equals(format)))
+                    log.log("INFO","smtp_mime task="+task.id+" type="+format);
                   finish(task, start, done, success, stop, result);
                 });
           });

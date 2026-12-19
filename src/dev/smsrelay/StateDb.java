@@ -165,6 +165,21 @@ public final class StateDb implements Closeable {
     }
   }
 
+  // 正常Provider短信的结构化邮件信息，不改任务正文/目标/标识；旧行缺元数据时由worker安全包装原payload。
+  JSONObject smsMailMetadata(Task task) {
+    if(!"smtp".equals(task.channel)||!"sms".equals(task.kind))return null;
+    try(Cursor c=query("SELECT e.source,e.body,e.occurred,e.receiver FROM relay_events e "
+        +"JOIN messages m ON m.id=e.message WHERE e.message=? AND e.kind='sms' "
+        +"AND e.synthetic=0 AND m.provider_id>0",new String[]{String.valueOf(task.message)})) {
+      if(!c.moveToFirst()||c.isNull(0)||c.isNull(1)||c.isNull(3))return null;
+      JSONObject receiver=new JSONObject(c.getString(3));
+      return new JSONObject().put("sender",c.getString(0)).put("body",c.getString(1))
+          .put("received",c.getLong(2)).put("slot",receiver.optInt("slot"))
+          .put("receiver",receiver.optString("number","未知"))
+          .put("carrier",receiver.optString("carrier","未知"));
+    } catch(JSONException invalidMetadata) {return null;}
+  }
+
   void addChannelTest(Sms sms, Config cfg) throws Exception {
     Routing.Event event = new Routing.Event("test",sms.fingerprint(),sms.address,sms.subject(),
         sms.body,"","",sms.date,0,false);
