@@ -43,6 +43,7 @@ header .btn{border-color:#78877c;color:inherit}.btn.primary{background:var(--acc
 label.field{display:grid;gap:4px;font-size:13px;font-weight:650}
 input:not([type=checkbox]),textarea,select{width:100%;min-width:0;min-height:38px;border:1px solid #a9b1a7;background:#fffefa;border-radius:5px;padding:7px 9px}
 textarea{resize:vertical}input[type=checkbox]{width:19px;height:19px;accent-color:var(--accent);margin:0 6px 0 0;vertical-align:middle}.choice{display:inline-flex;align-items:center;min-height:38px;margin-right:12px}
+input[aria-invalid=true]{outline:2px solid var(--accent);outline-offset:1px}.field-error{font-weight:500;color:var(--accent-ink)}
 .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap}.toolbar>*{width:auto}.toolbar input,.toolbar select{width:auto;max-width:100%}
 .app-list{max-height:320px;overflow:auto;margin-top:8px}.app-list label{cursor:pointer}.app-list .line{justify-content:start;padding:9px 10px}
 .app-icon{width:30px;height:30px;object-fit:contain;border-radius:5px;background:#ebeee6;display:grid;place-items:center;flex:none;font-weight:700;color:#414b42}
@@ -52,6 +53,9 @@ details.split>summary{font-weight:720;cursor:pointer;margin-bottom:8px}details:n
 .history-row{width:100%;border:0;background:transparent;text-align:left;color:inherit}.history-row:hover{background:#ebeee6}
 .log{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;background:var(--dark);color:#f2f5ef;padding:17px;border-radius:var(--radius);font:12px/1.65 ui-monospace,monospace}
 .article{white-space:pre-wrap;overflow-wrap:anywhere;padding:13px;background:#f0efe8;border:1px solid var(--line)}
+.sms-copy{font-size:18px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0 22px}
+.sms-meta{color:var(--muted);font-size:13px;line-height:1.85;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.sms-meta div+div{margin-top:2px}.sms-sender{font-size:25px;letter-spacing:0;min-width:0}
 dialog{width:min(620px,calc(100% - 24px));max-height:88svh;border:1px solid #8b958a;border-radius:var(--radius);background:var(--surface);color:var(--ink);padding:18px}
 dialog::backdrop{background:#121911a0}.timeline{list-style:none;margin:0;padding:0}.timeline li{padding:8px 0;border-bottom:1px solid var(--line)}
 .empty{padding:20px;color:var(--muted)}
@@ -72,6 +76,13 @@ dialog::backdrop{background:#121911a0}.timeline{list-style:none;margin:0;padding
 </div></nav>
 <main class="wrap"><div id="banner" class="notice" role="status" aria-live="polite"></div><div id="view"></div></main>
 <dialog id="detail" aria-labelledby="detail-title"><div id="detail-content"></div></dialog>
+<dialog id="sample-confirm" aria-labelledby="sample-confirm-title">
+<h2 id="sample-confirm-title">确认投递模拟消息？</h2>
+<p>将按已保存的规则实际投递，并保留测试记录。请确认内容不含私人信息。</p>
+<p id="sample-copy" class="article"></p>
+<div class="toolbar"><button class="btn" data-action="cancel-sample" autofocus>取消</button>
+<button class="btn primary" data-action="submit-sample">确认发送一次</button></div>
+</dialog>
 <script>
 (function() {
 "use strict";
@@ -84,29 +95,52 @@ const terms={ready:"监听已就绪",disabled:"功能已关闭",connecting:"正�
   queued:"已入队",received:"已收到",sending:"正在发送",retry_wait:"等待重试",
   waiting_network:"等待网络",throttled:"渠道限频",duplicate_update:"合并重复更新",
   unchanged_notification:"通知内容没有变化",manual_retry:"手动重试",expired:"已过期",
-  pending:"待发送",succeeded:"服务器已接受",failed:"发送失败",call_expired:"来电提醒过期",
+  pending:"待发送",succeeded:"服务器已接受",failed:"发送失败",call_expired:"来电提醒过期",HELD:"已暂缓",
   PENDING:"待发送",SENDING:"正在发送",SUCCEEDED:"服务器已接受",FAILED:"发送失败",EXPIRED:"已过期",
   server_accepted:"服务器已接受",wecom_interval:"等待企业微信发送间隔",network_unavailable:"网络不可用",
   notification_interval:"等待普通通知邮件的发送间隔",
   hold_pending:"变更可能暂停已有任务"};
-const errors={service_offline:"后台服务未运行",bad_request:"无法读取模块响应",config_changed:"配置刚刚被其他操作修改，请刷新后重新编辑",
+const errors={service_offline:"后台服务未运行",service_stopping:"后台正在停止，未接受新操作。",bad_request:"无法读取模块响应",config_changed:"配置刚刚被其他操作修改，请刷新后重新编辑",
+  control_timeout:"后台响应超时，操作结果未确认。请核实当前状态，不要直接重复提交。",control_failed:"后台命令未正常完成，请先核对状态。",
+  stop_not_confirmed:"停止结果尚未确认。请刷新核实，不要直接重复操作。",start_not_confirmed:"启动结果尚未确认。请刷新查看等待或异常原因。",
   config_not_applied:"文件有还未应用的修改，请先在 Magisk 操作菜单重载",validation_failed:"配置校验失败，原配置仍在使用",
   retry_unavailable:"这条任务已过期、已处理，或原目标已停用",test_rate_limit:"测试发送至少相隔 15 秒",record_missing:"记录已过保留期限"};
 const view=$("#view");
 let page="overview", status=null, settings=null, apps=null, bridge,
   busy=false, queuedPage=null, draft=null, filters={kind:"",state:"",channel:"",search:"",from:0}, before=null;
 // 页面缓存只留在当前 WebView 内存。关闭页面后，草稿和历史摘要随之释放。
-let externalGuard=null, parkedRules=null, parkedDirty=false, historyCache=null, historyRead=0, logRead=0;
+let externalGuard=null, parkedRules=null, parkedDirty=false, historyCache=null, historyRead=0, logRead=0, dashboardRead=0;
+let pendingSample=null;
 const logCache=new Map();
 const cacheMs=15000;
+const reads=new Map();
+const readOnlyOps=new Set(["dashboard","status","settings","history","detail","logs","apps"]);
+// 只合并同时发生的相同只读请求；不重放配置写入、发送或启停命令。
+function readOnce(key,payload,refresh=false){
+  if(refresh)reads.delete(key);
+  if(reads.has(key))return reads.get(key);
+  const p=call(payload).finally(()=>{if(reads.get(key)===p)reads.delete(key);});
+  reads.set(key,p);return p;
+}
+function invalidateReads(){
+  reads.clear();dashboardRead++;historyRead++;logRead++;historyCache=null;logCache.clear();
+}
 const offlineReasons={
-  startup_wait_timeout:"开机等待首次解锁已超时。现在可以手动恢复。",
-  startup_waiting_for_unlock:"开机正在等待首次解锁。",
+  waiting_boot:"正在等待系统完成开机，后台尚未就绪。请稍后刷新状态。",
+  startup_wait_timeout:"开机后等待首次解锁超时，后台尚未就绪。若已解锁，请先刷新状态。",
+  startup_waiting_for_unlock:"正在等待首次解锁。重启后需先在手机上解锁一次，普通锁屏不受影响。",
+  retry_wait:"后台退出后正在等待自动重试，尚未恢复监听。请稍后刷新状态。",
+  user_stopped:"服务已手动停止，监听和发送已暂停，现有待发任务保留。",
+  module_disabled:"模块已停用。请先在模块管理器中启用，再启动服务。",
   crash_limit_reached:"后台连续退出，自动重试已停止。",
-  startup_failed:"上次初始化失败，请查看运行日志。",
-  startup_initializing:"已进入初始化阶段，尚未确认监听就绪。",
-  stopped:"后台当前已停止。"
+  startup_failed:"后台初始化失败，请查看运行日志。",
+  startup_initializing:"后台正在初始化，尚未确认监听就绪。请稍后刷新状态。",
+  service_unresponsive:"核心进程仍持有实例锁，但控制接口没有正常响应，不能确认功能就绪。请查看日志。",
+  stopped:"暂时无法连接后台，未找到明确的停止原因。"
 };
+const offlineLabels={waiting_boot:"等待系统开机",startup_wait_timeout:"首次解锁等待超时",startup_waiting_for_unlock:"等待首次解锁",
+  startup_initializing:"后台初始化中",retry_wait:"等待自动重试",user_stopped:"服务已手动停止",module_disabled:"模块已停用",
+  startup_failed:"后台初始化失败",crash_limit_reached:"连续异常，已停止重试",service_unresponsive:"后台接口无响应"};
 const text=(v)=>v==null?"":String(v);
 function esc(v){return text(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 const tr=v=>terms[v] || v || "—";
@@ -118,19 +152,19 @@ function encode(obj){
   let raw="";for(const b of bytes)raw+=String.fromCharCode(b);
   return btoa(raw).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 }
-function asyncExec(cmd) {
+function asyncExec(cmd,timeoutMs=42000) {
   return new Promise((resolve,reject)=>{
     const id="smsrelayResult"+Math.random().toString(36).slice(2);
-    const timer=setTimeout(()=>{delete window[id];reject(new Error("操作超时，可刷新状态确认结果"));},42000);
+    const timer=setTimeout(()=>{delete window[id];reject(new Error("操作超时，结果未确认。请刷新状态核实，不要直接重复提交。"));},timeoutMs);
     window[id]=(code,out)=>{clearTimeout(timer);delete window[id];Number(code)===0?resolve(out):reject(new Error("模块命令未成功"));};
     try {window.ksu.exec(cmd,"{}",id);} catch(e){clearTimeout(timer);delete window[id];reject(e);}
   });
 }
-function spawnExec(cmd){
+function spawnExec(cmd,timeoutMs=42000){
   return new Promise((resolve,reject)=>{
     const id="smsrelayProcess"+Math.random().toString(36).slice(2), lines=[];
     const finish=(error)=>{clearTimeout(timer);delete window[id];error?reject(error):resolve(lines.join("\n"));};
-    const timer=setTimeout(()=>finish(new Error("操作超时，可刷新状态确认结果")),42000);
+    const timer=setTimeout(()=>finish(new Error("操作超时，结果未确认。请刷新状态核实，不要直接重复提交。")),timeoutMs);
     window[id]={
       stdout:{emit:(event,line)=>{if(event==="data")lines.push(line);}},
       stderr:{emit:()=>{}},
@@ -155,8 +189,9 @@ async function call(payload){
   if(!bridge) bridge=connector();
   const value=encode(payload);
   if(value.length>49152)throw new Error("提交内容过长。");
-  const cmd="printf '%s\\n' '"+value+"' | /data/adb/modules/smsrelay/webctl";
-  const reply=await bridge(cmd);
+  const cmd="printf '%s\\n' '"+value+"' | /data/adb/modules/smsrelay/webctl"+(readOnlyOps.has(payload.op)?" read":"");
+  // 停止需等待控制请求和监督进程收尾；超时不代表失败，不自动重放。
+  const reply=await bridge(cmd,payload.op==="stop"?90000:42000);
   const lines=text(reply).trim().split(/\r?\n/);
   let result;
   try {result=JSON.parse(lines[lines.length-1]);} catch(_){throw new Error("模块没有返回有效状态。");}
@@ -165,11 +200,12 @@ async function call(payload){
 }
 function btn(label,action,primary=false){return '<button class="btn'+(primary?' primary':'')+'" data-action="'+action+'">'+label+'</button>';}
 function renderHeader(){
+  const queue=status?.running?status.queue:null;
   $("#version").textContent=status?.version?"v"+status.version:"";
-  $("#summary").textContent=status?.running?"后台正在运行 · "+(status.online?"网络可用":"等待网络"):status?"后台已停止":"状态读取失败";
-  $("#pending").textContent=status?.queue?((status.queue?.PENDING||0)+(status.queue?.SENDING||0)):"—";
-  if(status?.queue?.HELD)$("#summary").textContent+=" · "+status.queue.HELD+" 项暂缓";
-  $("#failed").textContent=status?.queue?(status.queue.FAILED||0):"—";
+  $("#summary").textContent=status?.running?"后台正在运行 · "+(status.online?"网络可用":"等待网络"):status?(offlineLabels[status.reason]||"未连接到后台"):"状态读取失败";
+  $("#pending").textContent=queue?((queue.PENDING||0)+(queue.SENDING||0)):"—";
+  if(queue?.HELD)$("#summary").textContent+=" · "+queue.HELD+" 项暂缓";
+  $("#failed").textContent=queue?(queue.FAILED||0):"—";
 }
 function healthText(h){return !h?.enabled?"功能已关闭":h?.listener?.startsWith("unavailable")?"系统监听不可用":tr(h?.listener);}
 function channelText(rule){return ["wecom","smtp"].filter(x=>rule?.[x]).map(x=>names[x]+(settings?.[x]?.enabled?"":"（渠道关闭）")).join("、")||"未选渠道";}
@@ -178,13 +214,14 @@ function guardSummary(){
   const state={installed:"已安装",disabled:"已标记停用",removing:"已标记移除"}[externalGuard.state]||"未知";
   return '<aside class="card split spaced"><strong>SMSRelay 守护 · '+state+'</strong><small>'
     +(externalGuard.log_mtime?"守护日志最后写入　"+esc(when(externalGuard.log_mtime)):"暂无守护日志")
-    +'</small></aside>';
+    +'</small><small>安装标志和日志时间不能证明守护进程仍在运行。</small></aside>';
 }
 function overview(){
   if(!status){view.innerHTML='<section class="card empty">请通过「刷新状态」读取后台状态。</section>';return;}
   if(!status.running){
     view.innerHTML='<section class="card empty">'+esc(offlineReasons[status.reason]||offlineReasons.stopped)
-      +'<div class="toolbar spaced">'+btn("启动服务","start",true)+'<button class="btn" data-page="logs">查看运行日志</button></div></section>'+guardSummary();
+      +(status.last_reason?'<small>最近记录：'+esc(offlineLabels[status.last_reason]||"未知状态记录")+'。仅供排查，不代表当前健康。</small>':"")
+      +'<div class="toolbar spaced">'+(status.reason==="module_disabled"?"":btn("启动服务","start",true))+'<button class="btn" data-page="logs">查看运行日志</button></div></section>'+guardSummary();
     return;
   }
   view.innerHTML='<section class="section"><div class="section-head"><h2>功能与监听</h2><div class="toolbar">'+btn("检查监听","listeners")+btn("停止服务","stop")+'</div></div><div class="card">'
@@ -208,8 +245,8 @@ function sampleControls(){
     +labelField("通知类别（可选）","sample-category")
     +labelField("卡槽（可选）","sample-slot","1",'min="0" max="8"',"number")
     +labelField("通知标题","sample-title","模拟标题")
-    +'</div><label class="field">正文<textarea id="sample-body" rows="2">这是一条模拟消息</textarea></label><small>预览使用已保存的规则。测试路线会实际发送标记为测试的消息。</small>'
-    +'<div class="toolbar">'+btn("预览匹配","preview")+btn("测试这条路线","test")+'</div><pre id="preview-result" class="article" hidden></pre></div></section>';
+    +'</div><label class="field">正文<textarea id="sample-body" rows="2">【青禾书店】预订的图书已到店。这是一条模拟消息。</textarea></label><small>请只填虚构内容。卡槽用于匹配规则，不读取本机号码。预览不会发送，测试路线会实际投递。</small>'
+    +'<div class="toolbar">'+btn("预览匹配","preview")+btn("测试这条路线","test")+'</div><pre id="preview-result" class="article" role="status" hidden></pre></div></section>';
 }
 function namesForKinds(){return {sms:names.sms,call:names.call,notification:names.notification};}
 function renderRules(){
@@ -249,6 +286,25 @@ function renderApps(){
   $("#app-packages").innerHTML=apps.map(a=>'<option value="'+esc(a.pkg)+'">'+esc(a.label)+'</option>').join("");
 }
 const items=v=>v.split(/[\n,，]/).map(x=>x.trim()).filter(Boolean);
+function validateForm(){
+  const invalid=(id,message)=>{
+    const field=$("#"+id),section=field.closest("details");
+    if(section)section.open=true;
+    field.setAttribute("aria-invalid","true");
+    const hint=document.createElement("small");hint.className="field-error";hint.textContent=message;
+    hint.id=id+"-error";field.setAttribute("aria-describedby",hint.id);field.after(hint);
+    field.focus();field.scrollIntoView?.({block:"center"});
+    throw new Error(message);
+  };
+  view.querySelectorAll(".field-error").forEach(x=>x.remove());
+  view.querySelectorAll('[aria-invalid="true"]').forEach(x=>{x.removeAttribute("aria-invalid");x.removeAttribute("aria-describedby");});
+  if(items($("#sim-slots").value).some(x=>!/^[1-8]$/.test(x)))invalid("sim-slots","卡槽应为 1 到 8 的整数，多个卡槽用逗号分隔。");
+  for(const [id,max,label] of [["history-days",30,"历史保留天数"],["smtp-port",65535,"SMTP 端口"]]){
+    const raw=$("#"+id).value;
+    if(id==="smtp-port"&&!$("#smtp-enabled").checked&&raw===String(settings.smtp.port??""))continue;
+    if(!/^\d+$/.test(raw)||Number(raw)<1||Number(raw)>max)invalid(id,label+"应为 1 到 "+max+" 的整数。");
+  }
+}
 function readChanges(){
   const c={};
   const field=id=>$("#"+id).value;
@@ -282,7 +338,7 @@ async function save(changes){
     if(!confirm("这次修改将使 "+reply.count+" 个待发任务暂停。旧内容不会改发到新地址。继续保存？"))return;
     reply=await call({...payload,confirm_hold:true});
   }
-  parkedRules=null;parkedDirty=false;historyCache=null;logCache.clear();
+  parkedRules=null;parkedDirty=false;invalidateReads();
   settings=reply;
   status=reply.status;
   renderHeader();
@@ -295,7 +351,7 @@ function history(){
     +'<select id="filter-channel" aria-label="按渠道筛选">'+selectOptions({"":"全部渠道",wecom:names.wecom,smtp:names.smtp},filters.channel)+'</select>'
     +'<select id="filter-state" aria-label="按状态筛选">'+selectOptions({"":"全部状态",PENDING:"待发送",SUCCEEDED:"已接受",FAILED:"失败",EXPIRED:"过期"},filters.state)+'</select>'
     +'<input id="filter-since" aria-label="起始日期" type="date">'
-    +'<input id="filter-search" aria-label="搜索来源" placeholder="搜来源、包名或标题" value="'+esc(filters.search)+'">'+btn("筛选","filter",true)
+    +'<input id="filter-search" aria-label="搜索来源" placeholder="搜来源、包名或标题" value="'+esc(filters.search)+'">'+btn("筛选","filter",true)+btn("清除筛选","reset-filter")
     +'</div><div class="card spaced" id="history-list"></div><div class="spaced" id="more-wrap"></div></section>';
   if(filters.from)$("#filter-since").value=new Date(filters.from).toLocaleDateString("sv-SE");
 }
@@ -304,8 +360,15 @@ async function loadHistory(append=false,useCache=false){
   if(!append)before=null;
   const requestId=++historyRead,key=JSON.stringify(filters);
   const hit=useCache && historyCache?.key===key && performance.now()-historyCache.at<cacheMs;
-  if(!append)list.textContent="正在读取收发记录…";
-  const rows=hit?historyCache.rows:(await call({op:"history",...filters,...(before?{before}:{})})).rows||[];
+  if(!append){list.textContent="正在读取收发记录…";$("#more-wrap").textContent="";}
+  const payload={op:"history",...filters,...(before?{before}:{})};
+  let rows;
+  try{rows=hit?historyCache.rows:(await readOnce("history:"+key+":"+(payload.before||""),payload,!useCache)).rows||[];}
+  catch(e){
+    if(requestId!==historyRead || !list.isConnected)return;
+    if(!append)list.textContent="收发记录读取失败。请重新筛选。";
+    throw e;
+  }
   if(requestId!==historyRead || !list.isConnected)return;
   if(!append&&!hit)historyCache={key,rows,at:performance.now()};
   const content=rows.map(r=>'<button class="line history-row" data-action="detail-'+r.id+'"><div><strong>'
@@ -316,14 +379,28 @@ async function loadHistory(append=false,useCache=false){
   before=rows.length?rows[rows.length-1].id:before;
   $("#more-wrap").innerHTML=rows.length===40?btn("更早的记录","older"):"";
 }
+function detailIntro(r){
+  const sms=r.kind==="sms";
+  const title=sms?(r.source||"未知号码"):(r.title||names[r.kind]);
+  const top='<div class="section-head"><h2 id="detail-title" class="'+(sms?'sms-sender':'')+'">'+esc(title)+'</h2>'+btn("关闭","close-detail")+'</div>';
+  if(!sms)return top+'<p class="hint">'+esc(r.source)+' · '+esc(when(r.occurred))+(r.category?' · '+esc(r.category):'')+'</p>'
+    +'<div class="article">'+esc(r.body||(r.kind==="call"?"响铃事件":"系统未提供正文"))+'</div>';
+  const sim=r.receiver, info=[];
+  if(sim?.slot>0)info.push('卡 '+sim.slot);
+  if(!r.synthetic && sim){for(const s of [sim.carrier,sim.number])if(s&&s!=="未知")info.push(s);}
+  const lines=[(r.synthetic?'模拟接收':'手机接收')+'　'+when(r.occurred)];
+  if(info.length)lines.push(info.join(' · '));
+  for(const k of ["wecom","smtp"]){
+    const first=r.steps.find(x=>x.channel===k&&x.state==="sending");
+    if(first)lines.push(names[k]+'首次开始发送　'+when(first.at));
+  }
+  return top+'<p class="sms-copy">'+esc(r.body||"系统未提供正文")+'</p><div class="sms-meta">'
+    +lines.map(line=>'<div>'+esc(line)+'</div>').join('')+'</div>';
+}
 async function showDetail(id){
   const r=await call({op:"detail",id});
-  $("#detail-content").innerHTML='<div class="section-head"><h2 id="detail-title">'+esc(r.title||names[r.kind])+'</h2>'+btn("关闭","close-detail")+'</div>'
-    +'<p class="hint">'+esc(r.source)+' · '+esc(when(r.occurred))+(r.category?' · '+esc(r.category):'')+'</p>'
-    +(r.kind==="sms"&&r.receiver?'<p class="hint">接收卡　'+esc((r.receiver.slot>0?"卡"+r.receiver.slot:"未知")+" · "+r.receiver.carrier)
-      +'<br>本机号码　'+esc(r.receiver.number)+'</p>':"")
-    +'<div class="article">'+esc(r.body||(r.kind==="call"?"响铃事件":"系统未提供正文"))+'</div>'
-    +'<div class="toolbar spaced">'+btn("分享脱敏记录","share-"+id)+'</div><h3 class="spaced">时间线</h3><ol class="timeline">'+r.steps.map(x=>'<li><strong>'+esc(tr(x.state))+'</strong>　'+esc(names[x.channel]||"")
+  $("#detail-content").innerHTML=detailIntro(r)
+    +'<div class="toolbar spaced">'+btn("分享脱敏记录","share-"+id)+'</div><h3 class="spaced">时间线</h3><ol class="timeline">'+r.steps.map(x=>'<li><strong>'+esc(x.state==="received"?"模块记录事件":tr(x.state))+'</strong>　'+esc(names[x.channel]||"")
     +' <small>'+esc(when(x.at))+(x.attempt?' · 次数 '+x.attempt:"")+(x.reason?' · '+esc(tr(x.reason)):"")+'</small></li>').join("")
     +'</ol><h3 class="spaced">渠道任务</h3>'+r.tasks.map(t=>'<div class="line"><span>'+esc(names[t.channel])+' · '+esc(t.held?"已暂缓":tr(t.state))
     +(t.parts>1?'（'+t.part+'/'+t.parts+'）':"")+'<small>'+esc(tr(t.reason))
@@ -341,23 +418,39 @@ function showExport(title,r) {
 }
 async function renderLogs(){
   view.innerHTML='<section class="section"><div class="section-head"><h2>运行日志</h2>'+btn("导出脱敏诊断","export")+'</div><div class="toolbar">'
-    +box("仅告警和错误","warnings",warningsOnly)+btn("刷新日志","log-refresh")+'</div><pre class="log spaced" id="log">正在读取日志…</pre></section>';
+    +box("仅告警和错误","warnings",warningsOnly)+btn("刷新日志","log-refresh")+'<input type="search" id="log-search" aria-label="筛选当前日志" placeholder="搜索当前最多 50 行日志">'
+    +'<input type="date" id="log-date" aria-label="筛选已加载日志日期">'+btn("清除筛选","log-reset")+'</div><small>日期与搜索仅筛选当前已加载的最近 50 行，不查询完整历史。日期按日志标注的日期匹配。</small><pre class="log spaced" id="log">正在读取日志…</pre></section>';
+  $("#log-search").addEventListener("input",filterLogs);
+  $("#log-date").addEventListener("input",filterLogs);
   await loadLogs(true);
+}
+function filterLogs(){
+  const item=logCache.get($("#warnings").checked);if(!item)return;
+  const q=$("#log-search").value.trim().toLowerCase(),date=$("#log-date").value;
+  $("#log").textContent=item.text.split("\n").filter(s=>(!q||s.toLowerCase().includes(q))&&(!date||s.slice(0,10)===date)).join("\n")
+    ||(q||date?"当前已加载的最近 50 行中没有匹配的日志。":"暂无日志。");
 }
 let warningsOnly=true;
 async function loadLogs(useCache=false){
   const target=$("#log"),requestId=++logRead,warnings=$("#warnings").checked;
   const cached=logCache.get(warnings);
-  if(useCache && cached && performance.now()-cached.at<cacheMs){target.textContent=cached.text;return;}
-  const r=await call({op:"logs",warnings});
+  if(useCache && cached && performance.now()-cached.at<cacheMs){filterLogs();return;}
+  logCache.delete(warnings);
+  const payload={op:"logs",warnings};let r;
+  target.textContent="正在读取日志…";
+  try{r=await readOnce("logs:"+warnings,payload,!useCache);}
+  catch(e){
+    if(requestId!==logRead || !target.isConnected)return;
+    logCache.delete(warnings);target.textContent="读取失败，请刷新日志。";throw e;
+  }
   if(requestId!==logRead || !target.isConnected)return;
-  target.textContent=r.text||"没有匹配的日志。";
-  logCache.set(warnings,{at:performance.now(),text:target.textContent});
+  logCache.set(warnings,{at:performance.now(),text:r.text||""});filterLogs();
 }
 function confirmDiscard(){
   const dirty=parkedDirty||(page==="rules"&&$("#sms-keywords")&&Object.keys(readChanges()).length>0);
   if(dirty&&!confirm("规则有未保存的修改。要放弃这些修改吗？"))return false;
-  parkedRules=null;parkedDirty=false;return true;
+  // 确认不是提交成功。仅在保存或面板重新读取成功后释放草稿。
+  return true;
 }
 async function changePage(target){
   if(target===page)return;
@@ -382,7 +475,12 @@ function navigate(target){
   changePage(target).catch(e=>{if(page===target)showMsg(e.message||"页面读取失败。",true);});
 }
 async function load(){
-  const dashboard=await call({op:"dashboard"});
+  const requestId=++dashboardRead;
+  let dashboard;
+  try{dashboard=await readOnce("dashboard",{op:"dashboard"});}
+  catch(e){if(requestId!==dashboardRead)return;throw e;}
+  if(requestId!==dashboardRead)return;
+  parkedRules=null;parkedDirty=false;
   status=dashboard.status;settings=dashboard.settings;externalGuard=dashboard.external_guard;
   renderHeader();
   if(page==="overview")overview();
@@ -391,15 +489,15 @@ async function load(){
 async function action(a){
   if(a==="refresh"||a==="start"){
     if(!confirmDiscard())return;
-    logCache.clear();historyCache=null;
-    if(a==="start")await call({op:"start"});
+    if(a==="start"){await call({op:"start"});invalidateReads();}
+    else {historyCache=null;logCache.clear();}
     await load();return;
   }
   if(a==="stop"){
     if(!confirm("停止后会暂停监听和发送，现有待发任务会保留。确定停止吗？"))return;
     if(!confirmDiscard())return;
     await call({op:"stop",confirmed:true});
-    historyCache=null;logCache.clear();
+    invalidateReads();
     await load();return;
   }
   if(a==="listeners"){status=await call({op:"listeners"});overview();return;}
@@ -409,8 +507,11 @@ async function action(a){
     const change={};for(const f of ["enabled","wecom","smtp"])change["routing."+k+"."+f]=f==="enabled"?!r.enabled:r[f];
     await save(change);return;
   }
-  if(a==="save"){await save(readChanges());return;}
+  if(a==="save"){validateForm();await save(readChanges());return;}
   if(a==="apps"){if(!apps)apps=(await call({op:"apps"})).apps;renderApps();return;}
+  if(a==="reset-filter"){
+    filters={kind:"",state:"",channel:"",search:"",from:0};history();await loadHistory();return;
+  }
   if(a==="filter"){
     for(const k of ["kind","state","channel","search"])filters[k]=$("#filter-"+k).value;
     filters.from=$("#filter-since").value?new Date($("#filter-since").value+"T00:00:00").getTime():0;
@@ -419,28 +520,47 @@ async function action(a){
   if(a==="older"){await loadHistory(true);return;}
   if(a.startsWith("detail-")){await showDetail(Number(a.slice(7)));return;}
   if(a==="close-detail"){$("#detail").close();return;}
-  if(a.startsWith("retry-")){historyCache=null;logCache.clear();await call({op:"retry",id:Number(a.slice(6))});await showDetail(Number($("#detail").dataset.id));showMsg("已重新进入队列。");return;}
+  if(a.startsWith("retry-")){invalidateReads();await call({op:"retry",id:Number(a.slice(6))});await showDetail(Number($("#detail").dataset.id));showMsg("已重新进入队列。");return;}
+  if(a==="log-reset"){$("#log-search").value="";$("#log-date").value="";filterLogs();return;}
   if(a==="log-refresh"){await loadLogs();return;}
   if(a==="export"){showExport("脱敏诊断",await call({op:"export"}));return;}
   if(a.startsWith("share-")){showExport("脱敏记录",await call({op:"share",id:Number(a.slice(6))}));return;}
-  if(a==="preview"||a==="test"){
-    const sample={op:a,kind:$("#sample-kind").value,source:$("#sample-source").value||"模拟号码",
+  if(a==="cancel-sample"){pendingSample=null;$("#sample-confirm").close();return;}
+  if(a==="preview"||a==="test"||a==="submit-sample"){
+    const submit=a==="submit-sample";
+    const sample=submit?pendingSample:{op:a,kind:$("#sample-kind").value,source:$("#sample-source").value||"模拟号码",
       slot:Number($("#sample-slot").value),pkg:$("#sample-pkg").value,category:$("#sample-category").value,
       title:$("#sample-title").value,body:$("#sample-body").value};
-    if(a==="test"&&!confirm("测试会向当前规则选择的渠道发送一条模拟消息。继续？"))return;
-    const r=await call({...sample,confirmed:a==="test"});
-    if(a==="test"){historyCache=null;logCache.clear();}
+    if(a==="test"){
+      $("#sample-copy").textContent=names[sample.kind]+" · "+(sample.kind==="notification"?sample.pkg:sample.source)+"\n"+sample.body;
+      $("#sample-confirm").showModal();pendingSample=sample;return;
+    }
+    if(submit){
+      if(!sample||!$("#sample-confirm").open)return;
+      pendingSample=null;$("#sample-confirm").close();invalidateReads();
+    }
     const out=$("#preview-result");out.hidden=false;
-    out.textContent=(r.id?"已入队，记录 #"+r.id:r.decision==="queued"?"符合规则 · 仅预览":tr(r.decision))+(r.channels.length?" · "+r.channels.map(k=>names[k]).join("、"):"")
+    out.textContent=submit?"正在提交模拟消息，请勿重复操作…":"正在预览…";
+    let r;
+    try{r=await call({...sample,confirmed:submit});}
+    catch(e){
+      out.textContent=submit?"未确认是否入队，请先查看收发记录，不要重复发送。":"预览失败，未发送。";
+      throw e;
+    }
+    out.textContent=(r.id?"已入队，记录 #"+r.id+"。送达情况请查看收发记录":r.decision==="queued"?"符合规则 · 仅预览":tr(r.decision))+(r.channels.length?" · "+r.channels.map(k=>names[k]).join("、"):"")
       +"\n\n"+r.title+"\n"+r.body;
   }
 }
+$("#sample-confirm").addEventListener("close",()=>{pendingSample=null;$("#sample-copy").textContent="";});
 async function guard(work){
   if(busy)return;busy=true;
+  const buttons=Array.from(document.querySelectorAll('#refresh,button[data-action]')).filter(el=>!el.disabled);
+  buttons.forEach(el=>{el.disabled=true;});
   view.setAttribute("aria-busy","true");
   try{showMsg("处理中…");await work();}
   catch(e){showMsg(e.message||"操作未完成。",true);if(!status&&page==="overview")overview();}
   finally{
+    buttons.forEach(el=>{el.disabled=false;});
     busy=false;view.setAttribute("aria-busy","false");
     if($("#banner").textContent==="处理中…")showMsg("");
     if(queuedPage){const next=queuedPage;queuedPage=null;navigate(next);}

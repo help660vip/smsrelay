@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "android": {
+    "name": "android.jar",
+    "sha256": "fd628aa21321859a9035c6aae4b084b7d3fdb3f230be5cd5ec76541e32f7c963",
+    "archive_lock": "platform.zip",
+    "member": "android-33/android.jar"
+  },
+  "host_json": {
+    "name": "android-json.jar",
+    "sha256": "dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79",
+    "url": "https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar"
+  }
+}

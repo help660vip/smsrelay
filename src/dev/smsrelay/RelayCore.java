@@ -9,6 +9,7 @@ import java.util.concurrent.*;
 import org.json.*;
 
 public final class RelayCore implements AutoCloseable {
+  static final String VERSION = "0.2.2-rc3";
   final File home;
   final Handler h;
   Config cfg;
@@ -30,12 +31,13 @@ public final class RelayCore implements AutoCloseable {
   private final ConnectivityManager.NetworkCallback callback;
   private boolean injectedOffline;
   private final String instance = java.util.UUID.randomUUID().toString();
+  private final long startedAt = System.currentTimeMillis();
 
   private boolean online() {
     return !injectedOffline && device.online();
   }
 
-  private boolean watching, busy, closed;
+  private boolean watching, busy, stopping, closed;
   private Process child;
   private PowerManager.WakeLock wake;
   public long sends;
@@ -47,7 +49,7 @@ public final class RelayCore implements AutoCloseable {
     h = handler;
     cfg = loadEffective(dir);
     log = new Logger(home, cfg);
-    log.log("INFO", "starting smsrelay 0.2.2-rc2");
+    log.log("INFO", "starting smsrelay " + VERSION);
     db = new StateDb(home);
     db.cleanup(cfg);
     device = new Device(h);
@@ -193,7 +195,8 @@ public final class RelayCore implements AutoCloseable {
   }
 
   void dispatch() {
-    if (closed) return;
+    // 停止标记可能先于控制线程排队的stop命令到达；入口必须拒绝先前排队的pump。
+    if (stopping || closed || Main.blocked(home)) return;
     h.removeCallbacks(pump);
     StateDb.Task startedTask = null;
     try {
@@ -236,11 +239,12 @@ public final class RelayCore implements AutoCloseable {
       final StateDb.Task task = candidate;
       Config snapshot = new Config(task.settings);
       if (task.attempt >= snapshot.retry.length + 1) {
-        db.result(task, false, true, "interrupted_attempt_limit", cfg, now);
+        db.result(task, false, true, "interrupted_attempt_limit", snapshot, now);
         log.log("WARN", "attempt_limit task=" + task.id);
         h.post(pump);
         return;
       }
+      final SampleSms sample = db.webSample(task);
       busy = true;
       db.sending(task);
       startedTask = task;
@@ -271,6 +275,14 @@ public final class RelayCore implements AutoCloseable {
                       .put(
                           "message_id",
                           Rules.hash(task.message + ":" + task.id + ":" + task.payload));
+              if (sample != null) {
+                long at = System.currentTimeMillis();
+                request.put("payload", task.payload + "\n" + sample.attempt(at));
+                if (task.channel.equals("smtp")) {
+                  request.put("sample_html", sample.html(db.marker, at));
+                  request.put("sample_subject", db.marker + " [测试] " + sample.subject());
+                }
+              }
               try (OutputStream out = p.getOutputStream()) {
                 out.write((request.toString() + "\n").getBytes("UTF-8"));
               }
@@ -302,12 +314,19 @@ public final class RelayCore implements AutoCloseable {
       if (wake != null && wake.isHeld()) wake.release();
       busy = false;
       log.error("dispatch", e);
+      if(e instanceof android.database.sqlite.SQLiteException) {
+        // 查询或发送状态持久化失败不能静默卡住队列；由监督器执行同一有限恢复预算。
+        if(child!=null)child.destroy();
+        child=null;
+        System.exit(70);
+        return;
+      }
       if (startedTask != null) {
         try {
           if (child != null) child.destroy();
           child = null;
           db.result(
-              startedTask, false, false, "local_dispatch_failure", cfg, System.currentTimeMillis());
+              startedTask, false, false, "local_dispatch_failure", new Config(startedTask.settings), System.currentTimeMillis());
           h.post(pump);
         } catch (Exception persistence) {
           log.error("dispatch_persist", persistence);
@@ -328,7 +347,8 @@ public final class RelayCore implements AutoCloseable {
         db.offline(t);
         log.log("INFO", "waiting_network task=" + t.id);
       } else {
-        db.result(t, success, permanent, code, cfg, System.currentTimeMillis());
+        // 一次发送的限额和退避都使用同一配置快照，不能因途中保存设置而改变结算语义。
+        db.result(t, success, permanent, code, new Config(t.settings), System.currentTimeMillis());
         log.log(
             success ? "INFO" : "WARN",
             "delivery task="
@@ -368,8 +388,10 @@ public final class RelayCore implements AutoCloseable {
     return new JSONObject()
         .put("pid", android.os.Process.myPid())
         .put("instance", instance)
-        .put("running", true)
-        .put("version", "0.2.2-rc2")
+        .put("running", !stopping)
+        .put("stopping", stopping)
+        .put("started_at", startedAt)
+        .put("version", VERSION)
         .put("enabled", Routing.enabled(cfg,"sms"))
         .put("health", new JSONObject()
             .put("sms", health("sms",source.registered() ? "ready" : "disconnected"))
@@ -381,6 +403,7 @@ public final class RelayCore implements AutoCloseable {
         .put("observer_registered", source.registered())
         .put("compatibility", source.branch())
         .put("queue", db.status().put("HELD",db.held(cfg)))
+        .put("sqlite_reads",db.readQueries())
         .put("queries", source.queries())
         .put("callbacks", source.callbacks)
         .put("scans", source.scans)
@@ -404,13 +427,17 @@ public final class RelayCore implements AutoCloseable {
     Logger.atomic(new File(home,"config.active.json"),next.raw.toString());
     cfg=next;
     source.configure(next);
-    log.configure(next);
-    configureSources();
+    // 持久化已提交后，日志维护失败不能让UI回滚config.json却保留新的active配置。
+    // 监听器的可用性由health单独报告，不把配置已保存冒充功能已就绪。
+    try { log.configure(next); } catch(Exception e) { log.error("reload_log_maintenance",e); }
+    try { configureSources(); } catch(Exception e) { log.error("reload_listeners",e); }
     log.log("INFO","configuration_reloaded");
     dispatch();
   }
 
   public String command(String command) throws Exception {
+    if (stopping && !command.equals("status") && !command.equals("stop"))
+      return command.startsWith("web ") ? WebPanel.error("service_stopping").toString() : "ERROR service_stopping";
     if (command.startsWith("web ")) return panel.request(command.substring(4));
     if (command.equals("test-offline") || command.equals("test-online")) {
       if (!home.getName().startsWith("smsrelay-test-"))
@@ -481,7 +508,10 @@ public final class RelayCore implements AutoCloseable {
       case "export":
         return Control.export(home, status().toString());
       case "stop":
-        h.postDelayed(
+        if (stopping) return "stopping";
+        Main.markStopped(home);
+        // 给控制连接留出写回时间，但从接受停止请求起就不再发起新任务。
+        if (!h.postDelayed(
             () -> {
               try {
                 close();
@@ -489,7 +519,9 @@ public final class RelayCore implements AutoCloseable {
               }
               System.exit(0);
             },
-            150);
+            150)) throw new IOException("stop scheduling failed");
+        stopping = true;
+        h.removeCallbacks(pump);
         return "stopping";
       default:
         throw new IllegalArgumentException("unknown command");
@@ -498,17 +530,21 @@ public final class RelayCore implements AutoCloseable {
 
   @Override
   public synchronized void close() throws Exception {
+    if(closed)return;
     closed = true;
     h.removeCallbacks(pump);
     if (child != null) child.destroy();
-    if (wake != null && wake.isHeld()) wake.release();
+    Exception failure=null;
+    try { if (wake != null && wake.isHeld()) wake.release(); } catch(Exception e){failure=e;}
     work.shutdownNow();
-    watch(false);
-    events.close();
-    source.close();
-    device.close();
+    // 一个系统服务失联不能阻止其余订阅、数据库和文件被释放。
+    try { watch(false); } catch(Exception e){if(failure==null)failure=e;}
+    try { events.close(); } catch(Exception e){if(failure==null)failure=e;}
+    try { source.close(); } catch(Exception e){if(failure==null)failure=e;}
+    try { device.close(); } catch(Exception e){if(failure==null)failure=e;}
     log.log("INFO", "stopped");
-    log.close();
-    db.close();
+    try { log.close(); } catch(Exception e){if(failure==null)failure=e;}
+    try { db.close(); } catch(Exception e){if(failure==null)failure=e;}
+    if(failure!=null)throw failure;
   }
 }

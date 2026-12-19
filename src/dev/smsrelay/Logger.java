@@ -89,13 +89,15 @@ public final class Logger implements Closeable {
   public void log(String level, String message) {
     if (rank(level) < rank(config.logging.optString("level", "INFO"))) return;
     long now = clock.wall(), mono = clock.mono();
-    if (lastMono != 0 && Rules.timeJump(now - lastWall, mono - lastMono))
+    boolean jumped = Rules.timeJump(now - lastWall, mono - lastMono);
+    if (jumped)
       holdUntil = Math.max(holdUntil, Math.max(now, lastWall) + 86400000);
     lastWall = now;
     lastMono = mono;
     try {
       if (!day(now).equals(lastDay) || file.length() >= config.logging.getLong("max_bytes"))
         maintain(false);
+      else if (jumped) saveClock(lastDay, now, mono);
       SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.ROOT);
       f.setTimeZone(TimeZone.getTimeZone(config.logging.getString("timezone")));
       String safe = message.replace('\r', ' ').replace('\n', ' ');
@@ -173,18 +175,22 @@ public final class Logger implements Closeable {
       }
       if (!tmp.renameTo(file)) throw new IOException("log replace failed");
     }
+    saveClock(today, now, clock.mono());
     lastDay = today;
+    android.system.Os.chmod(file.getParent(), 0700);
+    if (file.exists()) android.system.Os.chmod(file.getPath(), 0600);
+  }
+
+  private void saveClock(String today, long now, long mono) throws Exception {
     atomic(
         meta,
         new JSONObject()
             .put("day", today)
             .put("wall", now)
             .put("hold_until", holdUntil)
-            .put("mono", clock.mono())
+            .put("mono", mono)
             .put("boot", bootId)
             .toString());
-    android.system.Os.chmod(file.getParent(), 0700);
-    if (file.exists()) android.system.Os.chmod(file.getPath(), 0600);
   }
 
   public boolean failed() {
@@ -192,16 +198,20 @@ public final class Logger implements Closeable {
   }
 
   public static void atomic(File f, String s) throws IOException {
-    File tmp = new File(f.getPath() + ".new");
-    try (FileOutputStream o = new FileOutputStream(tmp)) {
-      o.write(s.getBytes("UTF-8"));
-      o.getFD().sync();
-    }
-    if (!tmp.renameTo(f)) throw new IOException("atomic replace");
+    // 先限制临时文件权限，所有可能失败的写入都完成后，才替换旧文件。
+    File tmp = File.createTempFile(".smsrelay-", ".new", f.getAbsoluteFile().getParentFile());
+    boolean replaced = false;
     try {
-      android.system.Os.chmod(f.getPath(), 0600);
-    } catch (Exception e) {
-      throw new IOException("chmod", e);
+      try { android.system.Os.chmod(tmp.getPath(), 0600); }
+      catch (Exception e) { throw new IOException("chmod", e); }
+      try (FileOutputStream o = new FileOutputStream(tmp)) {
+        o.write(s.getBytes("UTF-8"));
+        o.getFD().sync();
+      }
+      if (!tmp.renameTo(f)) throw new IOException("atomic replace");
+      replaced = true;
+    } finally {
+      if (!replaced) tmp.delete();
     }
   }
 

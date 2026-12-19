@@ -1,4 +1,41 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 export CLASSPATH="$MODDIR/smsrelay.jar"
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -ne 1 ] || [ "$1" != read ]; then
+    printf '%s\n' '{"error":"bad_request"}'
+    exit 0
+  fi
+  # Only this mode consumes stdin here. The normal mutation route remains one app_process call.
+  IFS= read -r token || [ -n "$token" ] || token=
+  case "$token" in
+    ''|*[!A-Za-z0-9_-]*) printf '%s\n' '{"error":"bad_request"}'; exit 0 ;;
+  esac
+  if [ "${#token}" -gt 49152 ]; then
+    printf '%s\n' '{"error":"bad_request"}'
+    exit 0
+  fi
+  if [ -S /data/adb/smsrelay/run/web.sock ]; then
+    if reply=$(printf 'web-read %s\n' "$token" |
+      /system/bin/toybox nc -U -w 2 -W 35 /data/adb/smsrelay/run/web.sock 2>/dev/null); then
+      # The server parses and reserializes one JSON object before adding this final line.
+      # Requiring the terminator rejects a timed-out or truncated transport response.
+      end='
+SMSRELAY_WEB_JSON_END'
+      case "$reply" in
+        *"$end")
+          reply=${reply%"$end"}
+          case "$reply" in
+            \{*\}) printf '%s\n' "$reply"; exit 0 ;;
+          esac
+          ;;
+      esac
+    fi
+  fi
+  # Main validates the same read allowlist BEFORE offline fallback or abstract IPC.
+  # Never downgrade a read-labelled request to the unrestricted web entry point.
+  printf '%s\n' "$token" |
+    /system/bin/app_process /system/bin --nice-name=smsrelay-webui dev.smsrelay.Main web /data/adb/smsrelay read
+  exit $?
+fi
 exec /system/bin/app_process /system/bin --nice-name=smsrelay-webui dev.smsrelay.Main web /data/adb/smsrelay

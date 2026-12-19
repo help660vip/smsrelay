@@ -35,6 +35,7 @@ public final class SelfTest {
     final List<StateDb.Sms> rows = new ArrayList<>();
     long n;
     ContentObserver observer;
+    Runnable afterTop;
 
     public Cursor query(String[] cols, String where, String[] args, String sort) {
       n++;
@@ -49,7 +50,8 @@ public final class SelfTest {
         if (include) chosen.add(s);
       }
       if (sort != null && sort.startsWith("date DESC"))
-        Collections.sort(chosen, (a, b) -> Long.compare(b.date, a.date));
+        Collections.sort(chosen, (a, b) -> a.date == b.date
+            ? Long.compare(b.providerId,a.providerId) : Long.compare(b.date, a.date));
       else
         Collections.sort(
             chosen,
@@ -61,6 +63,8 @@ public final class SelfTest {
           && sort.contains("LIMIT 1")
           && !sort.contains("LIMIT 512")
           && chosen.size() > 1) chosen = new ArrayList<>(chosen.subList(0, 1));
+      if (sort != null && sort.contains("LIMIT 512") && chosen.size() > 512)
+        chosen = new ArrayList<>(chosen.subList(0,512));
       MatrixCursor c = new MatrixCursor(cols);
       for (StateDb.Sms s : chosen) {
         Object[] values = new Object[cols.length];
@@ -83,6 +87,11 @@ public final class SelfTest {
               break;
           }
         c.addRow(values);
+      }
+      if (afterTop != null && sort != null && sort.equals("_id DESC LIMIT 1")) {
+        Runnable arrived = afterTop;
+        afterTop = null;
+        arrived.run();
       }
       return c;
     }
@@ -227,8 +236,38 @@ public final class SelfTest {
     Logger.atomic(new File(stopped,"run/last-error.txt"),"startup_wait_timeout; unlock then use start");
     Logger.atomic(new File(stopped,"logs/service.log"),"0|date|INFO|started\n0|date|WARN|test_warning\n");
     JSONObject offline = Main.offlineWeb(stopped,new JSONObject().put("op","dashboard")).getJSONObject("status");
-    check(!offline.getBoolean("running") && offline.getString("reason").equals("startup_wait_timeout"),
-        "offline dashboard distinguishes timeout from normal stop");
+    check(!offline.getBoolean("running") && offline.getString("reason").equals("stopped")
+        && offline.getString("last_reason").equals("startup_wait_timeout"),
+        "offline dashboard separates stale error from current stopped state");
+    File metricsHome=new File(home,"sql-metrics");metricsHome.mkdirs();
+    try(StateDb measured=new StateDb(metricsHome)) {
+      long before=measured.readQueries();
+      measured.history.list("sms","",Long.MAX_VALUE,0,"","");
+      check(measured.readQueries()==before+1,"SQLite read metrics include history and do not query on observation");
+    }
+    File atomicHome=new File(home,"sending-atomic");atomicHome.mkdirs();
+    try(StateDb atomic=new StateDb(atomicHome)) {
+      atomic.begin();
+      try { atomic.add(sms(1,"SMSRELAY_TEST transaction failure"),cfg,false);atomic.commit(); }
+      finally { atomic.end(); }
+      StateDb.Task task=atomic.due(System.currentTimeMillis()+1000,atomic.allowed(cfg));
+      if(task==null)throw new AssertionError("missing synthetic task");
+      atomic.db.execSQL("CREATE TEMP TRIGGER synthetic_step_failure BEFORE INSERT ON relay_steps"
+          +" WHEN NEW.state='sending' BEGIN SELECT RAISE(ABORT,'synthetic history failure'); END");
+      boolean rejected=false;
+      try { atomic.sending(task); } catch(android.database.sqlite.SQLiteException expected) { rejected=true; }
+      check(rejected,"synthetic history write failure is observable");
+      check(task.attempt==0&&count(atomic,"SELECT COUNT(*) FROM tasks WHERE id="+task.id
+          +" AND state='PENDING' AND attempt=0")==1
+          &&count(atomic,"SELECT COUNT(*) FROM relay_steps WHERE state='sending'")==0,
+          "sending failure rolls back task state, attempt and timeline together");
+      atomic.db.execSQL("DROP TRIGGER synthetic_step_failure");
+      atomic.sending(task);
+      check(task.attempt==1&&count(atomic,"SELECT COUNT(*) FROM tasks WHERE id="+task.id
+          +" AND state='SENDING' AND attempt=1")==1
+          &&count(atomic,"SELECT COUNT(*) FROM relay_steps WHERE state='sending'")==1,
+          "sending state and timeline commit together after failure is removed");
+    }
     String warnings = Main.offlineWeb(stopped,new JSONObject().put("op","logs")).getString("text");
     check(warnings.contains("test_warning") && !warnings.contains("started"), "offline log filtering");
     check(Main.offlineWeb(stopped,new JSONObject().put("op","export")).getString("text").contains("startup_wait_timeout"),
@@ -369,11 +408,139 @@ public final class SelfTest {
             db.value("max_id") == 0 && count(db, "SELECT COUNT(*) FROM messages") == 1000,
             "failed capture transaction never advances cursor");
       }
+      db.db.execSQL("UPDATE messages SET created=?",new Object[]{System.currentTimeMillis()
+          -(capped.retention.getInt("dedup_days")+1L)*86400000L});
+      source.scan();
+      check(db.value("max_id")==5000 && count(db,"SELECT COUNT(*) FROM messages")==1,
+          "capture event reclaims expired baseline capacity without a timer or a send callback");
       source.close();
     }
+    queueRegressions(home,cfg,h);
     routingAndHistory(home,cfg);
     System.out.println(
         "SELFTEST_OK checks=" + checks + " no_network=true no_system_SMS_mutation=true");
+  }
+
+  private static void queueRegressions(File home, Config original, Handler handler) throws Exception {
+    JSONObject raw = new JSONObject(original.raw.toString());
+    raw.getJSONObject("retention").put("dedup_days",30).put("max_messages",1000);
+    raw.getJSONObject("wecom").put("enabled",true)
+        .put("webhook","https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SYNTHETIC");
+    raw.getJSONObject("smtp").put("enabled",true).put("host","smtp.example.invalid")
+        .put("port",465).put("tls","implicit").put("username","synthetic")
+        .put("password","synthetic").put("from","sender@example.invalid")
+        .put("to",new JSONArray().put("recipient@example.invalid"));
+    for (String key : new String[]{"sim_slots","numbers","keywords"})
+      raw.getJSONObject("filters").put(key,new JSONArray());
+    JSONObject routing = Routing.defaults(original);
+    routing.getJSONObject("sms").put("enabled",true).put("wecom",true).put("smtp",true);
+    routing.getJSONObject("call").put("enabled",true).put("wecom",false).put("smtp",true);
+    raw.put("routing",routing);
+    Config cfg = new Config(raw.toString());
+    File baseline = new File(home,"queue-baseline");
+    baseline.mkdirs();
+    Fake fake = new Fake();
+    long oldDate=System.currentTimeMillis()-3L*86400000L;
+    for(int i=1;i<=600;i++) {
+      StateDb.Sms s=sms(i,"synthetic history "+i); s.date=oldDate; fake.rows.add(s);
+    }
+    fake.afterTop=() -> {
+      StateDb.Sms delayed=sms(601,"synthetic delayed arrival");
+      delayed.date=oldDate;
+      fake.rows.add(delayed);
+    };
+    try(Logger log=new Logger(baseline,cfg); StateDb db=new StateDb(baseline)) {
+      SmsSource source=new SmsSource(handler,db,null,log,cfg,() -> {},fake);
+      check(count(db,"SELECT COUNT(*) FROM messages")==601 && db.pending()==2,
+          "first baseline covers over 512 old rows but keeps a delayed new arrival after snapshot");
+      for(StateDb.Sms s:fake.rows) s.providerId+=1000;
+      source.scan();
+      check(db.pending()==2,"restoring and renumbering baseline history does not create old sends");
+      source.close();
+      StateDb.Sms delayed=sms(9999,"synthetic arrival after restart");
+      delayed.date=oldDate; fake.rows.add(delayed);
+      source=new SmsSource(handler,db,null,log,cfg,() -> {},fake);
+      check(db.pending()==4,"restarting never treats a new backdated provider row as initial history");
+      source.close();
+    }
+
+    File firstCapacity=new File(home,"queue-first-capacity");
+    firstCapacity.mkdirs();
+    try(Logger log=new Logger(firstCapacity,cfg); StateDb db=new StateDb(firstCapacity)) {
+      Fake full=new Fake();
+      for(int i=1;i<=1001;i++) {
+        StateDb.Sms s=sms(i,"synthetic first baseline "+i); s.date=oldDate; full.rows.add(s);
+      }
+      try {
+        new SmsSource(handler,db,null,log,cfg,() -> {},full);
+        throw new AssertionError("oversized initial baseline accepted");
+      } catch(IOException expected) {
+        check(db.value("max_id")==0 && !db.get("initialized","false").equals("true")
+            && count(db,"SELECT COUNT(*) FROM messages")==0,
+            "initial baseline capacity failure rolls back fingerprints and initialization watermark");
+      }
+    }
+
+    File retries=new File(home,"queue-retries");
+    retries.mkdirs();
+    try(StateDb db=new StateDb(retries)) {
+      StateDb.Sms sms=sms(1,String.join("",Collections.nCopies(2600,"x")));
+      db.begin();
+      try { db.add(sms,cfg,false); db.commit(); } finally { db.end(); }
+      long now=System.currentTimeMillis();
+      StateDb.Task first=db.due(now,"t.channel='wecom'");
+      StateDb.Task mail=db.due(now,"t.channel='smtp'");
+      db.sending(mail); db.result(mail,true,false,"synthetic_accepted",cfg,now);
+      db.sending(first); db.result(first,false,true,"synthetic_failure",cfg,now);
+      long later=count(db,"SELECT id FROM tasks WHERE channel='wecom' AND part=2");
+      check(db.retryOne(later,cfg) && db.due(now,"t.channel='wecom'").id==first.id,
+          "retrying a blocked segment restores its first failed predecessor");
+      check(count(db,"SELECT COUNT(*) FROM tasks WHERE state='SUCCEEDED'")==1,
+          "retrying segments never replays a successful other channel");
+
+      db.begin();
+      try {
+        db.add(sms(2,"synthetic second message"),cfg,false);
+        db.addEvent(new Routing.Event("call","expired-retry","synthetic caller","synthetic call",
+            "","","",now-600001,1,false),cfg,true,"queued");
+        db.commit();
+      } finally { db.end(); }
+      Map<Long,String> metadata=new HashMap<>();
+      try(Cursor c=db.db.rawQuery("SELECT id,settings FROM tasks WHERE state!='SUCCEEDED'",null)) {
+        while(c.moveToNext()) metadata.put(c.getLong(0),new JSONObject(c.getString(1))
+            .put("task_metadata","synthetic-"+c.getLong(0)).toString());
+      }
+      for(Map.Entry<Long,String> entry:metadata.entrySet())
+        db.db.execSQL("UPDATE tasks SET state='FAILED',settings=? WHERE id=?",
+            new Object[]{entry.getValue(),entry.getKey()});
+      JSONObject paused=new JSONObject(cfg.raw.toString());
+      paused.getJSONObject("routing").getJSONObject("sms").put("enabled",false);
+      db.retry(new Config(paused.toString()));
+      check(db.pending()==0,"bulk retry respects disabled features and call expiry");
+
+      JSONObject changed=new JSONObject(cfg.raw.toString());
+      changed.getJSONObject("smtp").put("password","synthetic-new")
+          .put("to",new JSONArray().put("recipient@example.invalid").put("other@example.invalid"));
+      Config refreshed=new Config(changed.toString());
+      db.retry(refreshed);
+      check(db.pending()>0 && refreshed.smtp.getJSONArray("to").length()==2,
+          "bulk retry restores eligible tasks without changing the shared recipient list");
+      try(Cursor c=db.db.rawQuery("SELECT t.id,t.settings,t.channel FROM tasks t WHERE state='PENDING'",null)) {
+        while(c.moveToNext()) {
+          JSONObject before=new JSONObject(metadata.get(c.getLong(0))), after=new JSONObject(c.getString(1));
+          check(before.getString("message_subject").equals(after.getString("message_subject"))
+              && before.getString("task_metadata").equals(after.getString("task_metadata")),
+              "bulk retry retains each task subject and metadata "+c.getLong(0));
+          if(c.getString(2).equals("smtp")) check(after.getJSONObject("smtp").getJSONArray("to").length()==1
+              && after.getJSONObject("smtp").getString("password").equals("synthetic-new"),
+              "bulk retry refreshes credentials but retains the original single recipient");
+        }
+      }
+      check(count(db,"SELECT COUNT(*) FROM tasks t JOIN relay_events e ON e.message=t.message "
+          +"WHERE e.kind='call' AND t.state='FAILED'")==1,"expired failed call is not revived by bulk retry");
+      check(count(db,"SELECT COUNT(*) FROM tasks WHERE state='SUCCEEDED'")==1,
+          "bulk retry leaves successful tasks untouched");
+    }
   }
 
   private static void routingAndHistory(File home, Config original) throws Exception {
@@ -435,6 +602,20 @@ public final class SelfTest {
       JSONObject changed = new JSONObject(cfg.raw.toString());
       changed.getJSONObject("smtp").put("to",new JSONArray().put("another@example.invalid"));
       check(db.held(new Config(changed.toString()))==2,"old destination is held when recipient changes");
+
+      // 限定到本次合成事件，不能误用真实短信或以前版本的队列任务。
+      Routing.Event sample = new Routing.Event("sms",SampleSms.KEY_PREFIX+"isolated","106900003028",
+          "[测试] 书店到货通知","【青禾书店】图书已到店。","","",now,2,false);
+      long sampleId;
+      db.begin();
+      try { sampleId=db.addEvent(sample,cfg,true,"queued"); db.commit(); }
+      finally { db.end(); }
+      StateDb.Task demo=db.due(now+3,"t.message="+sampleId+" AND t.channel='smtp'");
+      check(demo!=null && db.webSample(demo)!=null && db.webSample(demo).slot==2
+          && demo.payload.contains("模拟接收：") && !demo.payload.contains("本机号码"),
+          "模拟邮件独立排版，不附带真实 SIM 信息");
+      check(db.history.detail(sampleId,db.allowed(cfg)).getBoolean("synthetic") && db.webSample(t)==null,
+          "历史区分模拟记录，原通知任务不使用模拟模板");
     }
     String jsonc="{\n  // keep this\n  \"smtp\": {\"password\": \"first\"} // keep this too\n}\n";
     String changed=JsonEdits.set(jsonc,"smtp.password","embedded \" quotes // text");

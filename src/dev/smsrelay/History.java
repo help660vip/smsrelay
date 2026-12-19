@@ -8,6 +8,7 @@ import org.json.JSONObject;
 
 final class History {
   private final SQLiteDatabase db;
+  private long readQueryCount;
   History(SQLiteDatabase db) {
     this.db = db;
     db.execSQL("CREATE TABLE IF NOT EXISTS relay_events (message INTEGER PRIMARY KEY, kind TEXT NOT NULL,"
@@ -16,7 +17,7 @@ final class History {
         + " synthetic INTEGER NOT NULL DEFAULT 0, receiver TEXT)");
     // 老记录按原样保留，避免把换卡后的号码写回历史。
     boolean hasReceiver = false;
-    try (Cursor columns = db.rawQuery("PRAGMA table_info(relay_events)",null)) {
+    try (Cursor columns = query("PRAGMA table_info(relay_events)",null)) {
       int name = columns.getColumnIndexOrThrow("name");
       while (columns.moveToNext()) if (columns.getString(name).equals("receiver")) hasReceiver = true;
     }
@@ -24,6 +25,14 @@ final class History {
     db.execSQL("CREATE TABLE IF NOT EXISTS relay_steps (id INTEGER PRIMARY KEY, message INTEGER NOT NULL,"
         + " task INTEGER, channel TEXT, at INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT, attempt INTEGER)");
     db.execSQL("CREATE INDEX IF NOT EXISTS relay_steps_message ON relay_steps(message,id)");
+  }
+
+  // 项目发起的只读 SQL 次数，包含控制查询；不是 SQLite 内部磁盘 IO。
+  long readQueries() { return readQueryCount; }
+
+  private Cursor query(String sql, String[] args) {
+    readQueryCount++;
+    return db.rawQuery(sql,args);
   }
 
   void event(long message, Routing.Event event, String decision, boolean synthetic) throws org.json.JSONException {
@@ -49,7 +58,7 @@ final class History {
   }
 
   void once(StateDb.Task t, String state, String reason) {
-    try (Cursor c = db.rawQuery("SELECT state,reason FROM relay_steps WHERE task=? ORDER BY id DESC LIMIT 1",
+    try (Cursor c = query("SELECT state,reason FROM relay_steps WHERE task=? ORDER BY id DESC LIMIT 1",
         new String[]{String.valueOf(t.id)})) {
       if (c.moveToFirst() && state.equals(c.getString(0)) && reason.equals(c.getString(1))) return;
     }
@@ -102,7 +111,7 @@ final class History {
     if (!state.isEmpty()) args.add(state);
     if (!search.isEmpty()) args.add(search);
     if (!kind.isEmpty()) args.add(kind);
-    try (Cursor c = db.rawQuery(sql,args.toArray(new String[0]))) {
+    try (Cursor c = query(sql,args.toArray(new String[0]))) {
       while (c.moveToNext()) rows.put(new JSONObject()
           .put("id",c.getLong(0)).put("kind",c.getString(1))
           .put("source",clip(c.getString(2),100)).put("title",clip(c.getString(3),120))
@@ -115,23 +124,23 @@ final class History {
   JSONObject detail(long id, String allowed) throws Exception {
     String[] args = {String.valueOf(id)};
     JSONObject result;
-    try (Cursor c = db.rawQuery("SELECT kind,source,title,body,pkg,category,occurred,captured,decision,receiver"
+    try (Cursor c = query("SELECT kind,source,title,body,pkg,category,occurred,captured,decision,receiver,synthetic"
         + " FROM relay_events WHERE message=?",args)) {
       if (!c.moveToFirst()) throw new IllegalArgumentException("record_missing");
       result = new JSONObject().put("kind",c.getString(0)).put("source",c.getString(1))
           .put("title",c.getString(2)).put("body",c.getString(3)).put("pkg",c.getString(4))
           .put("category",c.getString(5)).put("occurred",c.getLong(6)).put("captured",c.getLong(7))
-          .put("decision",c.getString(8));
+          .put("decision",c.getString(8)).put("synthetic",c.getInt(10)!=0);
       if (!c.isNull(9)) result.put("receiver",new JSONObject(c.getString(9)));
     }
     JSONArray steps = new JSONArray(), tasks = new JSONArray();
-    try (Cursor c = db.rawQuery("SELECT at,channel,task,state,reason,attempt FROM relay_steps"
+    try (Cursor c = query("SELECT at,channel,task,state,reason,attempt FROM relay_steps"
         + " WHERE message=? ORDER BY id",args)) {
       while(c.moveToNext()) steps.put(new JSONObject().put("at",c.getLong(0))
           .put("channel",c.getString(1)).put("task",c.getLong(2)).put("state",c.getString(3))
           .put("reason",c.getString(4)).put("attempt",c.getInt(5)));
     }
-    try (Cursor c = db.rawQuery("SELECT id,channel,state,error,next,part,parts,"
+    try (Cursor c = query("SELECT id,channel,state,error,next,part,parts,"
         + "CASE WHEN state='PENDING' AND NOT ("+allowed+") THEN 1 ELSE 0 END FROM tasks t WHERE message=?"
         + " ORDER BY id",args)) {
       while(c.moveToNext()) tasks.put(new JSONObject().put("id",c.getLong(0))

@@ -31,7 +31,7 @@ public final class SendWorker {
       timeout.setDaemon(true);
       timeout.start();
       if (job.getString("channel").equals("wecom")) wecom(cfg, job.getString("payload"));
-      else smtp(cfg, job.getString("payload"), job.getString("message_id"));
+      else smtp(cfg, job);
       result.put("success", true).put("permanent", false).put("code", "server_accepted");
     } catch (Exception e) {
       boolean permanent =
@@ -119,7 +119,10 @@ public final class SendWorker {
     }
   }
 
-  static void smtp(Config cfg, String payload, String stableId) throws Exception {
+  static void smtp(Config cfg, JSONObject job) throws Exception {
+    String stableId = job.getString("message_id");
+    String payload = job.getString("payload");
+    boolean sample = job.has("sample_html") && job.has("sample_subject");
     JSONObject s = cfg.smtp;
     Properties p = new Properties();
     String prefix = "mail.smtp.";
@@ -135,6 +138,7 @@ public final class SendWorker {
     p.setProperty(prefix + "quitwait", "false");
     javax.activation.MailcapCommandMap map = new javax.activation.MailcapCommandMap();
     map.addMailcap("text/plain;; x-java-content-handler=com.sun.mail.handlers.text_plain");
+    if (sample) SampleMail.register(map);
     javax.activation.CommandMap.setDefaultCommandMap(map);
     Session session = Session.getInstance(p);
     session.setDebug(false);
@@ -151,9 +155,10 @@ public final class SendWorker {
     for (int i = 0; i < to.length(); i++)
       recipients[i] = new InternetAddress(to.getString(i), true);
     m.setRecipients(Message.RecipientType.TO, recipients);
-    m.setSubject(cfg.raw.optString("message_subject", "smsrelay 新短信"), "UTF-8");
+    m.setSubject(sample ? job.getString("sample_subject") : cfg.raw.optString("message_subject", "smsrelay 新短信"), "UTF-8");
     m.setSentDate(new Date());
-    m.setText(payload, "UTF-8");
+    if (sample) SampleMail.apply(m, payload, job.getString("sample_html"));
+    else m.setText(payload, "UTF-8");
     m.saveChanges();
     SMTPTransport transport =
         new SMTPTransport(

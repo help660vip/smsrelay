@@ -14,7 +14,7 @@ public final class Config {
   public Config(String text) throws Exception {
     // Android 的 JSONTokener 支持带注释的配置。注释不会进入生效配置或任务快照。
     raw = new JSONObject(text);
-    if (raw.getInt("schema_version") != 1) throw new IllegalArgumentException("schema_version");
+    bounded(raw, "schema_version", 1, 1);
     enabled = raw.getBoolean("enabled");
     filters = raw.getJSONObject("filters");
     wecom = raw.getJSONObject("wecom");
@@ -24,14 +24,13 @@ public final class Config {
     for (String k : new String[] {"sim_slots", "numbers", "keywords"}) filters.getJSONArray(k);
     JSONArray slots = filters.getJSONArray("sim_slots");
     for (int i = 0; i < slots.length(); i++)
-      if (slots.getInt(i) < 1 || slots.getInt(i) > 8)
-        throw new IllegalArgumentException("sim_slots");
+      slots.put(i, integer(slots.get(i), "sim_slots", 1, 8));
     JSONArray a = raw.getJSONArray("retry_seconds");
     if (a.length() > 8) throw new IllegalArgumentException("retry_seconds");
     retry = new int[a.length()];
     for (int i = 0; i < retry.length; i++) {
-      retry[i] = a.getInt(i);
-      if (retry[i] < 1 || retry[i] > 86400) throw new IllegalArgumentException("retry_seconds");
+      retry[i] = integer(a.get(i), "retry_seconds", 1, 86400);
+      a.put(i, retry[i]);
     }
     JSONObject t = raw.getJSONObject("timeouts");
     connect = bounded(t, "connect_seconds", 1, 60);
@@ -64,10 +63,12 @@ public final class Config {
       from.validate();
       JSONArray to = smtp.getJSONArray("to");
       if (to.length() == 0 || to.length() > 20) throw new IllegalArgumentException("smtp.to");
+      Set<String> recipients = new HashSet<>();
       for (int i = 0; i < to.length(); i++) {
         javax.mail.internet.InternetAddress addr =
             new javax.mail.internet.InternetAddress(to.getString(i), true);
         addr.validate();
+        if (!recipients.add(addr.getAddress())) throw new IllegalArgumentException("smtp.to");
       }
     }
     if (!raw.has("routing") && enabled && !wecom.getBoolean("enabled") && !smtp.getBoolean("enabled"))
@@ -87,7 +88,17 @@ public final class Config {
   }
 
   static int bounded(JSONObject j, String key, int min, int max) throws Exception {
-    int n = j.getInt(key);
+    int value = integer(j.get(key), key, min, max);
+    j.put(key, value);
+    return value;
+  }
+
+  // 接受数学意义上的整数及旧整数字符串，但不截断小数或回绕溢出值。
+  // 调用方统一写回 Integer，避免验证通过后 Android getInt 的字符串规则不同。
+  private static int integer(Object value, String key, int min, int max) {
+    final int n;
+    try { n = new java.math.BigDecimal(String.valueOf(value).trim()).intValueExact(); }
+    catch (NumberFormatException | ArithmeticException invalid) { throw new IllegalArgumentException(key); }
     if (n < min || n > max) throw new IllegalArgumentException(key);
     return n;
   }

@@ -163,17 +163,20 @@ final class WebPanel {
     String body=History.clip(req.optString("body","这是一条模拟消息"),1800);
     long now=System.currentTimeMillis();
     int slot=req.optInt("slot",1);
-    Device.Sim sim=core.device.simAtSlot(slot);
-    Routing.Event event=new Routing.Event(kind,"web-test:"+java.util.UUID.randomUUID(),source,
-        kind.equals("call") ? "来电提醒 · "+source : kind.equals("sms") ? "新短信 · "+source : title,
+    // 模拟卡槽只用于匹配规则，预览和测试都不读取真实 SIM 号码。
+    SampleSms sms=kind.equals("sms") ? new SampleSms(source,body,now,slot) : null;
+    if (sms!=null) { source=sms.sender; body=sms.body; }
+    String key=(sms == null ? "web-test:" : SampleSms.KEY_PREFIX) + java.util.UUID.randomUUID();
+    Routing.Event event=new Routing.Event(kind,key,source,
+        kind.equals("call") ? "来电提醒 · "+source : sms!=null ? sms.subject() : title,
         body,pkg,History.clip(req.optString("category"),120),now,
-        slot,req.optBoolean("noisy",false),sim.number,sim.carrier);
+        slot,req.optBoolean("noisy",false));
     String decision=Routing.effect(core.cfg,event,core.db.marker);
     JSONArray channels=new JSONArray();
     if (decision.equals("queued")) for(String channel:Routing.CHANNELS)
       if(Routing.channel(core.cfg,channel)&&Routing.selected(core.cfg,kind,channel)) channels.put(channel);
     JSONObject result=new JSONObject().put("decision",decision).put("channels",channels)
-        .put("title",event.title).put("body",event.message());
+        .put("title",event.title).put("body",sms==null ? event.message() : sms.plain());
     if (!send || !decision.equals("queued")) return result;
     if (!req.optBoolean("confirmed")) throw new IllegalArgumentException("test_confirmation_required");
     if (now-core.db.value("last_web_test")<15000) throw new IllegalArgumentException("test_rate_limit");

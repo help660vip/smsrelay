@@ -23,6 +23,14 @@ API 25 用 ActivityManagerNative.getDefault，API 26 以上用 ActivityManager.g
 
 Java API 与依赖：没有 java.time、WorkManager、JobService 或 Manifest Receiver。Android 专用 JavaMail／Activation 1.6.7 上游最低 API 19。设备自测中的 String.join 需要较新系统，完整自测目前仅面向当前 API 33；不能用自测产物的 min-api 代替运行兼容验证。
 
+## rc3 启动依赖与验证边界
+
+- 启动等待需要支持 `resetprop -w` 的 Magisk，以及 ROM 正确发布用户0的 CE 可用状态属性；K40 上的 Magisk Alpha 30700 已检查具备此能力。
+- 系统解锁状态仍由 `IUserManager.isUserUnlocked(0)` 核实，不仅看属性、不用旧 PID 或 ready 文件判活。
+- 本轮 K40 隔离的真实属性变更/文件取消事件测试通过，SQLite/队列隔离回归通过。未完成整机重启后十分钟或数小时延迟解锁验收，不能把模拟等待时间当成这一证据。
+- 未安装 APK 的 root 进程不采用普通动态广播接收器保活；K40 注册成功但合成广播未投递，已弃用该候选实现。
+- Android Shell 如果缺少 `BOOTCLASSPATH`，`app_process` 可能无输出退出。这是本次调试入口环境问题；测试前需核实系统框架环境，不据此判断模块控制命令正常。
+
 参考源码：
 
 - [Android 7.1 Content.java](https://android.googlesource.com/platform/frameworks/base/+/android-7.1.0_r1/cmds/content/src/com/android/commands/content/Content.java)

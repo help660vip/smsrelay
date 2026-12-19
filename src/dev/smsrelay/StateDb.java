@@ -11,6 +11,7 @@ public final class StateDb implements Closeable {
   final SQLiteDatabase db;
   final History history;
   final String marker;
+  private long readQueryCount;
   private final java.util.Map<String,Long> notificationEvents =
       new LinkedHashMap<String,Long>(128,0.75f,true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String,Long> eldest) {
@@ -60,7 +61,7 @@ public final class StateDb implements Closeable {
               throw new android.database.sqlite.SQLiteDatabaseCorruptException(
                   "state corrupt; preserved for recovery");
             });
-    try (Cursor mode = db.rawQuery("PRAGMA journal_mode=DELETE", null)) {
+    try (Cursor mode = query("PRAGMA journal_mode=DELETE", null, false)) {
       mode.moveToFirst();
     }
     db.execSQL("PRAGMA synchronous=FULL");
@@ -88,8 +89,28 @@ public final class StateDb implements Closeable {
     android.system.Os.chmod(f.getPath(), 0600);
   }
 
+  // 项目发起的只读 SQL 次数，包含控制查询；不是 SQLite 内部磁盘 IO。
+  // 不计设置 journal_mode 的 PRAGMA、写 SQL 或 SelfTest 直接访问 db 的查询。
+  public long readQueries() {
+    return readQueryCount + (history == null ? 0 : history.readQueries());
+  }
+
+  private Cursor query(String sql, String[] args) {
+    return query(sql,args,true);
+  }
+
+  private Cursor query(String sql, String[] args, boolean readOnly) {
+    if (readOnly) readQueryCount++;
+    return db.rawQuery(sql,args);
+  }
+
+  private long scalar(String sql, String[] args) {
+    readQueryCount++;
+    return android.database.DatabaseUtils.longForQuery(db,sql,args);
+  }
+
   public String get(String k, String fallback) {
-    try (Cursor c = db.rawQuery("SELECT v FROM meta WHERE k=?", new String[] {k})) {
+    try (Cursor c = query("SELECT v FROM meta WHERE k=?", new String[] {k})) {
       return c.moveToFirst() ? c.getString(0) : fallback;
     }
   }
@@ -123,7 +144,25 @@ public final class StateDb implements Closeable {
   }
 
   long addEvent(Routing.Event event, Config cfg, boolean synthetic, String reason) throws Exception {
-    return enqueueEvent(event, -1, event.message(), cfg, false, synthetic, reason);
+    String text = synthetic && event.kind.equals("sms") && event.key.startsWith(SampleSms.KEY_PREFIX)
+        ? new SampleSms(event.source,event.body,event.occurred,event.slot).plain() : event.message();
+    return enqueueEvent(event, -1, text, cfg, false, synthetic, reason);
+  }
+
+  // 仅取 WebUI 手动构造的测试事件。旧队列没有新格式时保留原来的纯文本。
+  // 从已有记录重建，不在配置快照中再保存一份正文，也不改变重试任务的标识。
+  SampleSms webSample(Task task) {
+    if (!"sms".equals(task.kind) || task.part != task.parts || task.payload == null) return null;
+    if (task.parts == 1 && !task.payload.startsWith(marker + "\n【测试消息】\n")) return null;
+    try (Cursor c = query("SELECT e.source,e.body,e.occurred,e.receiver FROM relay_events e "
+        + "JOIN messages m ON m.id=e.message WHERE e.message=? AND e.synthetic=1 "
+        + "AND e.kind='sms' AND m.fp LIKE ?",new String[]{String.valueOf(task.message), SampleSms.KEY_PREFIX + "%"})) {
+      if (!c.moveToFirst() || c.isNull(0) || c.isNull(1) || c.isNull(3)) return null;
+      return new SampleSms(c.getString(0),c.getString(1),c.getLong(2),
+          new JSONObject(c.getString(3)).optInt("slot"));
+    } catch (JSONException invalidMetadata) {
+      return null;
+    }
   }
 
   void addChannelTest(Sms sms, Config cfg) throws Exception {
@@ -136,19 +175,24 @@ public final class StateDb implements Closeable {
       boolean baseline, boolean synthetic, String reason) throws Exception {
     long id = enqueueEvent(event,providerId,text,cfg,baseline,synthetic,reason);
     if (id == 0) return false;
-    return android.database.DatabaseUtils.longForQuery(db,
+    return scalar(
         "SELECT COUNT(*) FROM tasks WHERE message=?",new String[]{String.valueOf(id)}) > 0;
   }
 
   private long enqueueEvent(Routing.Event event, long providerId, String text, Config cfg,
       boolean baseline, boolean synthetic, String overrideReason) throws Exception {
     String fp = event.key;
-    try (Cursor c = db.rawQuery("SELECT 1 FROM messages WHERE fp=?", new String[] {fp})) {
+    try (Cursor c = query("SELECT 1 FROM messages WHERE fp=?", new String[] {fp})) {
       if (c.moveToFirst()) return 0;
     }
-    if (android.database.DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM messages", null)
-        >= cfg.retention.getInt("max_messages"))
-      throw new IOException("dedup capacity reached; no cursor advance");
+    if (scalar("SELECT COUNT(*) FROM messages", null)
+        >= cfg.retention.getInt("max_messages")) {
+      // 无发送任务时没有 finish 回调；容量命中由当前采集事件触发清理，不增加轮询。
+      cleanup(cfg);
+      if (scalar("SELECT COUNT(*) FROM messages", null)
+          >= cfg.retention.getInt("max_messages"))
+        throw new IOException("dedup capacity reached; no cursor advance");
+    }
     String decision = baseline ? "baseline" : overrideReason != null ? overrideReason
         : Routing.effect(cfg,event,marker);
     boolean send = decision.equals("queued");
@@ -169,7 +213,9 @@ public final class StateDb implements Closeable {
     // 按渠道、目标和分段记录任务，某个目标失败时可以独立补发。
     if (Routing.channel(cfg,"wecom") && (event.kind.equals("test") || Routing.selected(cfg,event.kind,"wecom"))) {
       // 给每一段都加上同一来源标记，收件端把消息拆开时也能识别回环。
-      List<String> segments = Rules.split(text.substring(marker.length()+1), 1860);
+      // 手动模拟短信末段为本次尝试时间留出 UTF-8 字节空间。
+      int limit = synthetic && event.kind.equals("sms") ? SampleSms.SEGMENT_BYTES : 1860;
+      List<String> segments = Rules.split(text.substring(marker.length()+1), limit);
       String target = Rules.hash(cfg.wecom.getString("webhook"));
       for (int i = 0; i < segments.size(); i++)
         task(
@@ -239,7 +285,7 @@ public final class StateDb implements Closeable {
             + " WHERE p.message=t.message AND p.channel=t.channel AND p.target=t.target AND"
             + " p.part<t.part AND p.state!='SUCCEEDED') AND (" + allowed + ")"
             + " ORDER BY CASE " + kindSql() + " WHEN 'call' THEN 0 WHEN 'sms' THEN 1 ELSE 2 END,t.id LIMIT 1";
-    try (Cursor c = db.rawQuery(sql, new String[] {"" + now})) {
+    try (Cursor c = query(sql, new String[] {"" + now})) {
       if (!c.moveToFirst()) return null;
       Task t = new Task();
       t.id = c.getLong(0);
@@ -262,7 +308,7 @@ public final class StateDb implements Closeable {
 
   long next(String allowed) {
     try (Cursor c =
-        db.rawQuery(
+        query(
             "SELECT MIN(t.next) FROM tasks t WHERE state='PENDING' AND NOT EXISTS(SELECT 1 FROM"
                 + " tasks p WHERE p.message=t.message AND p.channel=t.channel AND p.target=t.target"
                 + " AND p.part<t.part AND p.state!='SUCCEEDED') AND (" + allowed + ")",
@@ -307,18 +353,18 @@ public final class StateDb implements Closeable {
   }
 
   long lastCaptured(String kind) {
-    return android.database.DatabaseUtils.longForQuery(db,
+    return scalar(
         "SELECT COALESCE(MAX(captured),0) FROM relay_events WHERE kind=?",
         new String[]{kind});
   }
 
   long nextExpiry() {
-    return android.database.DatabaseUtils.longForQuery(db,"SELECT COALESCE(MIN(e.expires),0) FROM"
+    return scalar("SELECT COALESCE(MIN(e.expires),0) FROM"
         +" relay_events e JOIN tasks t ON t.message=e.message WHERE e.expires>0 AND t.state='PENDING'",null);
   }
 
   void expire(long now) {
-    if (android.database.DatabaseUtils.longForQuery(db,"SELECT COUNT(*) FROM tasks t "
+    if (scalar("SELECT COUNT(*) FROM tasks t "
         + "JOIN relay_events e ON e.message=t.message WHERE t.state='PENDING' AND e.expires>0 AND e.expires<=?",
         new String[]{String.valueOf(now)}) == 0) return;
     begin();
@@ -327,50 +373,81 @@ public final class StateDb implements Closeable {
   }
 
   long held(Config cfg) throws Exception {
-    return android.database.DatabaseUtils.longForQuery(db,
+    return scalar(
         "SELECT COUNT(*) FROM tasks t WHERE state='PENDING' AND NOT ("+allowed(cfg)+")",null);
   }
 
   boolean retryOne(long id, Config cfg) throws Exception {
-    String[] args = {String.valueOf(id)};
-    long message;
-    int part;
-    String channel, target;
-    JSONObject old;
-    try(Cursor c=db.rawQuery("SELECT t.message,t.channel,t.settings,t.target,t.part FROM tasks t "
-        +"WHERE t.id=? AND t.state='FAILED' AND ("+allowed(cfg)+") AND NOT EXISTS"
-        +"(SELECT 1 FROM relay_events e WHERE e.message=t.message AND e.expires>0 AND e.expires<="
-        +System.currentTimeMillis()+")",args)) {
-      if(!c.moveToFirst()) return false;
-      message=c.getLong(0);channel=c.getString(1);
-      old=new JSONObject(c.getString(2));target=c.getString(3);part=c.getInt(4);
-    }
-    JSONObject current = new JSONObject(cfg.raw.toString());
-    current.put("message_subject",old.optString("message_subject","smsrelay"));
-    if(channel.equals("smtp"))
-      current.getJSONObject("smtp").put("to",old.getJSONObject("smtp").getJSONArray("to"));
     begin();
     try {
-      db.execSQL("UPDATE tasks SET settings=?,state='PENDING',attempt=0,next=0,error='manual_retry' "
-          +"WHERE message=? AND target=? AND channel=? AND (id=? OR (part>? AND state='FAILED' "
-          +"AND error='blocked by failed earlier segment'))",
-          new Object[]{current.toString(),message,target,channel,id,part});
-      history.step(message,id,channel,System.currentTimeMillis(),"manual_retry","",0);
+      boolean changed = retryInTransaction(id,cfg,allowed(cfg),System.currentTimeMillis());
       commit();
+      return changed;
     } finally { end(); }
+  }
+
+  // 所有重试共享一个入口；调用方持有事务，批量重试不会嵌套事务。
+  private boolean retryInTransaction(long id, Config cfg, String allowed, long now) throws Exception {
+    String[] args = {String.valueOf(id)};
+    long message;
+    String channel, target;
+    try(Cursor c=query("SELECT t.message,t.channel,t.target FROM tasks t "
+        +"WHERE t.id=? AND t.state='FAILED' AND ("+allowed+") AND NOT EXISTS"
+        +"(SELECT 1 FROM relay_events e WHERE e.message=t.message AND e.expires>0 AND e.expires<="
+        +now+")",args)) {
+      if(!c.moveToFirst()) return false;
+      message=c.getLong(0);channel=c.getString(1);target=c.getString(2);
+    }
+    // 点击被前段阻塞的后段，也恢复同目标的首失败段；成功段绝不重发。
+    ArrayList<Long> ids = new ArrayList<>();
+    ArrayList<String> settings = new ArrayList<>();
+    try (Cursor c=query("SELECT id,settings FROM tasks WHERE message=? AND channel=? AND target=? "
+        +"AND state='FAILED' ORDER BY part",new String[]{String.valueOf(message),channel,target})) {
+      while(c.moveToNext()) {
+        ids.add(c.getLong(0));
+        settings.add(retrySettings(c.getString(1),cfg,channel));
+      }
+    }
+    for(int i=0;i<ids.size();i++) {
+      long taskId=ids.get(i);
+      db.execSQL("UPDATE tasks SET settings=?,state='PENDING',attempt=0,next=0,error='manual_retry' WHERE id=?",
+          new Object[]{settings.get(i),taskId});
+      history.step(message,taskId,channel,now,"manual_retry","",0);
+    }
     return true;
   }
 
+  static String retrySettings(String previous, Config cfg, String channel) throws Exception {
+    JSONObject old = new JSONObject(previous), current = new JSONObject(previous);
+    // 只刷新已定义的配置字段。主题及将来增加的每任务元数据保留各自原值。
+    for (String key : new String[]{"schema_version","enabled","filters","wecom","smtp",
+        "logging","retention","retry_seconds","timeouts","routing"}) {
+      if (cfg.raw.has(key)) current.put(key,cfg.raw.get(key));
+      else current.remove(key);
+    }
+    // 深拷贝，不能把单收件人列表写回共享的 cfg.smtp。
+    current = new JSONObject(current.toString());
+    if(channel.equals("smtp"))
+      current.getJSONObject("smtp").put("to",old.getJSONObject("smtp").getJSONArray("to"));
+    return current.toString();
+  }
+
   public long pending() {
-    return android.database.DatabaseUtils.longForQuery(
-        db, "SELECT COUNT(*) FROM tasks WHERE state IN ('PENDING','SENDING')", null);
+    return scalar(
+        "SELECT COUNT(*) FROM tasks WHERE state IN ('PENDING','SENDING')", null);
   }
 
   public void sending(Task t) {
-    db.execSQL(
-        "UPDATE tasks SET state='SENDING',attempt=attempt+1 WHERE id=?", new Object[] {t.id});
-    t.attempt++;
-    history.step(t.message,t.id,t.channel,System.currentTimeMillis(),"sending","",t.attempt);
+    int nextAttempt=t.attempt+1;
+    begin();
+    try {
+      db.execSQL(
+          "UPDATE tasks SET state='SENDING',attempt=attempt+1 WHERE id=?", new Object[] {t.id});
+      history.step(t.message,t.id,t.channel,System.currentTimeMillis(),"sending","",nextAttempt);
+      commit();
+    } finally { end(); }
+    // 只有数据库事务完成后才修改内存，避免失败时消费一次实际未发送的尝试。
+    t.attempt=nextAttempt;
   }
 
   public void result(
@@ -415,29 +492,14 @@ public final class StateDb implements Closeable {
   public int retry(Config cfg) throws Exception {
     begin();
     try {
-      if (cfg.wecom.getBoolean("enabled"))
-        db.execSQL(
-            "UPDATE tasks SET settings=?,state='PENDING',attempt=0,next=0,error='manual retry'"
-                + " WHERE state='FAILED' AND channel='wecom' AND target=?",
-            new Object[] {cfg.raw.toString(), Rules.hash(cfg.wecom.getString("webhook"))});
-      if (cfg.smtp.getBoolean("enabled")) {
-        JSONArray to = cfg.smtp.getJSONArray("to");
-        for (int i = 0; i < to.length(); i++) {
-          JSONObject snapshot = new JSONObject(cfg.raw.toString());
-          snapshot.getJSONObject("smtp").put("to", new JSONArray().put(to.getString(i)));
-          String target =
-              Rules.hash(
-                  cfg.smtp.getString("host")
-                      + "|"
-                      + cfg.smtp.getString("from")
-                      + "|"
-                      + to.getString(i));
-          db.execSQL(
-              "UPDATE tasks SET settings=?,state='PENDING',attempt=0,next=0,error='manual retry'"
-                  + " WHERE state='FAILED' AND channel='smtp' AND target=?",
-              new Object[] {snapshot.toString(), target});
-        }
+      String allowed = allowed(cfg);
+      long now = System.currentTimeMillis();
+      ArrayList<Long> ids = new ArrayList<>();
+      try (Cursor c=query("SELECT id FROM tasks t WHERE state='FAILED' AND ("+allowed+") "
+          +"ORDER BY message,channel,target,part",null)) {
+        while(c.moveToNext()) ids.add(c.getLong(0));
       }
+      for (long id : ids) retryInTransaction(id,cfg,allowed,now);
       commit();
     } finally {
       end();
@@ -447,7 +509,7 @@ public final class StateDb implements Closeable {
 
   public JSONObject status() throws Exception {
     JSONObject j = new JSONObject();
-    try (Cursor c = db.rawQuery("SELECT state,COUNT(*) FROM tasks GROUP BY state", null)) {
+    try (Cursor c = query("SELECT state,COUNT(*) FROM tasks GROUP BY state", null)) {
       while (c.moveToNext()) j.put(c.getString(0), c.getLong(1));
     }
     j.put("last_success", get("last_success", "none"));
@@ -457,17 +519,18 @@ public final class StateDb implements Closeable {
 
   public void cleanup(Config cfg) throws Exception {
     long now = System.currentTimeMillis();
-    db.execSQL(
-        "UPDATE messages SET body=NULL WHERE created<? AND NOT EXISTS(SELECT 1 FROM tasks WHERE"
-            + " message=messages.id AND state!='SUCCEEDED')",
-        new Object[] {now - cfg.retention.getInt("completed_body_hours") * 3600000L});
-    db.execSQL(
-        "UPDATE tasks SET payload=NULL,settings=NULL WHERE state='SUCCEEDED' AND message IN (SELECT"
-            + " id FROM messages WHERE body IS NULL)");
-    history.cleanup(now - cfg.retention.optInt("history_days",7) * 86400000L);
-    long cutoff = now - cfg.retention.getInt("dedup_days") * 86400000L;
-    begin();
+    boolean ownsTransaction = !db.inTransaction();
+    if (ownsTransaction) begin();
     try {
+      db.execSQL(
+          "UPDATE messages SET body=NULL WHERE created<? AND NOT EXISTS(SELECT 1 FROM tasks WHERE"
+              + " message=messages.id AND state!='SUCCEEDED')",
+          new Object[] {now - cfg.retention.getInt("completed_body_hours") * 3600000L});
+      db.execSQL(
+          "UPDATE tasks SET payload=NULL,settings=NULL WHERE state='SUCCEEDED' AND message IN (SELECT"
+              + " id FROM messages WHERE body IS NULL)");
+      history.cleanup(now - cfg.retention.optInt("history_days",7) * 86400000L);
+      long cutoff = now - cfg.retention.getInt("dedup_days") * 86400000L;
       db.execSQL(
           "DELETE FROM tasks WHERE message IN (SELECT id FROM messages WHERE created<?) AND NOT"
               + " EXISTS(SELECT 1 FROM tasks x WHERE x.message=tasks.message AND"
@@ -478,9 +541,9 @@ public final class StateDb implements Closeable {
           "DELETE FROM messages WHERE created<? AND NOT EXISTS(SELECT 1 FROM tasks WHERE"
               + " message=messages.id) AND NOT EXISTS(SELECT 1 FROM relay_events WHERE message=messages.id)",
           new Object[] {cutoff});
-      commit();
+      if (ownsTransaction) commit();
     } finally {
-      end();
+      if (ownsTransaction) end();
     }
   }
 

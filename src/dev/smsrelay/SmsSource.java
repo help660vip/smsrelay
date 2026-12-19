@@ -172,10 +172,12 @@ public final class SmsSource implements AutoCloseable {
     try (Cursor top = bridge.query(new String[] {"_id"}, null, null, "_id DESC LIMIT 1")) {
       if (top != null && top.moveToFirst()) snapshot = top.getLong(0);
     }
-    // 增量查询与最近记录适当重叠，以找回数据库重建或 ID 回退后的记录。重复项由指纹去重。
+    // 首次覆盖整个去重时间窗：只记近两天/512 条会漏掉启动前的历史指纹，
+    // 短信库恢复并重编号后这些历史就会被当作新短信。以后仍只做增量与有限重叠。
+    // 不用短信日期作首次水位：启动后入库的延迟短信可能带有更早的日期。
     List<StateDb.Sms> rows =
         first
-            ? read("date >= ?", new String[] {"" + (now - 172800000)}, "_id ASC")
+            ? read("date >= ?", new String[] {"" + oldestAllowed}, "_id ASC")
             : read(
                 "_id > ? OR date >= ?",
                 new String[] {"" + high, "" + (now - 172800000)},
