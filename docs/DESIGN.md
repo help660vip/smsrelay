@@ -6,7 +6,7 @@
 
 K40 的系统 ContentService 会拒绝未登记在 ActivityManager 的独立 root 进程直接注册观察器（`Failed to find PID`）。本模块使用系统框架的 **远程 Cursor 通知桥**：短信 Provider 的 Cursor 在 Provider 进程注册通知观察器，经 `CursorToBulkCursorAdaptor / BulkCursorToCursorAdaptor` 的 Binder 回调送达 root 进程，再触发本地 `ContentObserver`。持续保留一个空结果 Cursor，收到事件后才读新增收件短信。这条路径已通过 K40 真实来信验证。
 
-不存在短信轮询、进程定时巡检、心跳、周期 ping 或持续唤醒锁。正常监督阻塞 `waitFor()`。候选版对初始化和异常退出统一采用有限恢复，连续失败最多五次尝试，间隔 2、5、15、30 秒；子进程稳定运行十分钟后重置预算。主动停止不重启。跨进程锁保护监督、核心和人工启动操作。
+不存在短信轮询、进程定时巡检、心跳、周期 ping 或持续唤醒锁。正常监督阻塞 `waitFor()`。v0.2.2对初始化和异常退出统一采用有限恢复，连续失败最多五次尝试，间隔 2、5、15、30 秒；子进程稳定运行十分钟后重置预算。主动停止不重启。跨进程锁保护监督、核心和人工启动操作。
 
 开机入口不再每两秒查询系统并在三分钟后退出。监督进程用 Magisk `resetprop -w NAME OLD_VALUE` **只读等待**属性变化（不设置系统属性），醒来后由系统 `IUserManager.isUserUnlocked(0)` 确认首次正常解锁。普通锁屏不会撤销已解锁状态。`FileObserver` 负责停止/停用取消等待，不为此增加轮询。等待前先读属性旧值、再查状态，避免错过状态变化。依赖 Magisk 的阻塞式属性等待及 ROM 的 CE 状态属性；不支持时明确失败，不静默退回高频轮询。
 

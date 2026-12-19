@@ -61,7 +61,7 @@ Android shell 与这里的 Ubuntu/JDK 构建环境不同。维护者在本机真
 ## 安装包核对与独立设备夹具
 
 ```sh
-python3 scripts/check-package.py build/linux-<本轮目录>/smsrelay-0.2.2-rc4.zip
+python3 scripts/check-package.py build/linux-<本轮目录>/smsrelay-0.2.2.zip
 python3 scripts/build-device-tests.py --tools "$TOOLS" --jdk "$JDK"
 ```
 

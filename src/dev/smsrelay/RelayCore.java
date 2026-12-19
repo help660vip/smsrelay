@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 import org.json.*;
 
 public final class RelayCore implements AutoCloseable {
-  static final String VERSION = "0.2.2-rc4";
+  static final String VERSION = "0.2.2";
   final File home;
   final Handler h;
   Config cfg;

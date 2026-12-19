@@ -1,6 +1,6 @@
 # WebUI 快速上手
 
-v0.2.1 的本地管理页可以在 Magisk 手机上通过 KsuWebUIStandalone 打开。模块自身仍是 ZIP，Magisk 的「操作」菜单保留。KsuWebUI 只用于打开页面，关闭页面后，短信、响铃和应用通知仍由 Magisk 服务处理。
+v0.2.2 的本地管理页可以在 Magisk 手机上通过 KsuWebUIStandalone 打开。模块自身仍是 ZIP，Magisk 的「操作」菜单保留。KsuWebUI 只用于打开页面，关闭页面后，短信、响铃和应用通知仍由 Magisk 服务处理。
 
 1. 安装新版模块 ZIP，重启后打开 KsuWebUIStandalone，允许它使用 Magisk root 后选 **smsrelay**。
 2. 在「规则与渠道」设置企业微信和／或 SMTP，再勾选每项功能要用的渠道。旧版配置与队列保留，来电和应用通知默认关闭。
